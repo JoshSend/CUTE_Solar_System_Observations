@@ -13,7 +13,7 @@ from utils.subtraction import (
 
 Planet:str = "Mars"         # Mars | Jupiter | Uranus
 MODE:str   = "subtract"     # subtract | albedo; computes subtraction or albedo
-SAVE:bool  = False         # True: writes to output; False: Show on screen
+SAVE:bool  = True           # True: writes to output; False: Show on screen
 
 def main():
 

@@ -1,71 +1,54 @@
 """
-Helper for comparing flux data in CSV files using Pandas
+Find the brightest frame per visit (by INTEGRATED flux) for each planet, from the
+subtraction.py output CSVs. Paste the printed dict into subtraction.py.
 
-Created Sept. 24th, 2026
 @author: jose5987
 """
-
 import re
 from pathlib import Path
-from glob import glob
 import pandas as pd
 
-# Helpers
-def _get_spectra_dir()->Path: # gets directory for Mars spectra
+PLANETS = ['Mars', 'Uranus','Jupiter']          # 'Jupiter' missing
+
+def _spectra_dir(planet: str) -> Path:
     try:
-        base_dir = Path(__file__).resolve().parent
+        root = Path(__file__).resolve().parent.parent        # CUTE_Solar_System_Observations
     except NameError:
-        base_dir = Path.cwd()
+        root = Path.cwd()
+    return root / f'{planet.capitalize()}_analysis_2026' / 'outputs'
 
-    spectra_dir = base_dir.parent / 'Mars_analysis_2026' / 'codes' / 'output' / 'Spectra' / 'Fixed_Trace'
-
-    return spectra_dir
-
-def load_csv(spectra_dir: Path)-> pd.DataFrame:
+def load_csv(spectra_dir: Path) -> pd.DataFrame:
     all_dfs = []
-
-    csv_paths = list(spectra_dir.glob('Visit*/csv/*.csv'))
-
+    csv_paths = sorted(spectra_dir.glob('Visit*/*.csv'))     # subtraction.py: outputs/<Visit>/<stem>.csv
     if not csv_paths:
-        print(f'No CSV files under {spectra_dir}')
+        print(f'  No CSVs under {spectra_dir} — run subtraction.py for this planet first.')
         return pd.DataFrame()
-
     for path in csv_paths:
         df = pd.read_csv(path)
-        df['visit'] = path.parents[1].name
-        df['source_file'] = path.name
-
-        match = re.search(r'_frmid_(\d+)_', path.name)
-        df['frmid'] = int(match.group(1)) if match else None
-
+        df['visit'] = path.parent.name
+        m = re.search(r'frmid[_-]?(\d+)', path.name)         # matches "frmid_3726.csv"
+        df['frmid'] = int(m.group(1)) if m else None
         all_dfs.append(df)
+    return pd.concat(all_dfs, ignore_index=True)
 
-    combined_df = pd.concat(all_dfs, ignore_index=True)
-    return combined_df
-
-def max_flux_per_visit(df)-> pd.DataFrame:
-    """
-    Determines frmid with maximum flux in a visit
-    """
-    idx_max_flux = df.groupby('visit')['flux'].idxmax()
-
-    summary = (
-        df.loc[idx_max_flux, ['visit', 'frmid', 'flux']]
-        .sort_values(by='visit')
-        .reset_index(drop=True)
-    )
-    return summary
+def brightest_per_visit(df: pd.DataFrame) -> pd.DataFrame:
+    """Brightest frame = highest INTEGRATED flux (summed over wavelength), not the
+    single highest pixel — so a residual spike can't win."""
+    integ = df.groupby(['visit', 'frmid'])['flux'].sum().reset_index()
+    idx = integ.groupby('visit')['flux'].idxmax()
+    return integ.loc[idx].sort_values('visit').reset_index(drop=True)
 
 def main():
-    spectra_dir = _get_spectra_dir()
-    print(f'Reading CSVs from {spectra_dir}')
-
-    df = load_csv(spectra_dir)
-    if df.empty:
-        return
-
-    max_flux_df = max_flux_per_visit(df)
-    print(max_flux_df.to_string(index=False))
+    for planet in PLANETS:
+        d = _spectra_dir(planet)
+        print(f'\n=== {planet} ===  reading from {d}')
+        df = load_csv(d)
+        if df.empty:
+            continue
+        summary = brightest_per_visit(df)
+        print(summary.to_string(index=False))
+        bright = {row.visit: int(row.frmid) for row in summary.itertuples()}
+        print(f"\nBRIGHTEST_{planet.upper()} = {bright}")
 
 if __name__ == '__main__':
     main()
