@@ -30,8 +30,14 @@ from specutils.manipulation import gaussian_smooth, box_smooth
 from specreduce.background import Background
 from specreduce.extract import HorneExtract
 
-# ---- brightest frames ----
+# ---- frames to exclude ----
+SKIP_FRMID = {
+    'mars':    {4929},     # Mars not in frame
+    'uranus':  set(),
+    'jupiter': set(),
+}
 
+# ---- brightest frames ----
 BRIGHTEST_MARS = {
     'Visit1': 3735, 'Visit2': 4869, 'Visit3': 4925, 
     'Visit4': 4985, 'Visit5': 5037, 'Visit7': 5145, 
@@ -62,10 +68,12 @@ class Subtraction:
 
     N_SCI_COL   = 2048   # science columns
     XLO_OFF   = 2100     # science cols = [nx-2100 : nx-52] -> 2048
-    XHI_OFF   = 52           
-    TRACE_BAND = (40, 90) # row band to search for trace
+    XHI_OFF   = 52       
 
-    KSIG = 2.5        # science aperture half-width in sigma (±3σ captures ~99.7%)
+    APERTURE = 1.4      # science half-height = APERTURE * (measured FWHM / 2) when WIDEN
+    SCI_HALF = None     # fixed science half-height (rows); None -> adaptive / nominal
+    WIDEN    = True     # widen the aperture to the measured FWHM
+    TRACK    = True     # measure & apply the global row offset (False -> nominal position)
 
     HOT_WIN   = 7        # Hot pixel window
     HOT_SIGMA = 5.0      # Hot pixel std dev allowance
@@ -99,6 +107,8 @@ class Subtraction:
         self.brightest = BRIGHTEST.get(planet, {})
         self._bright_cache = {}
 
+        self.skip = SKIP_FRMID.get(planet, set())
+
     def _get_wv_soln(self):
         path = self.wv_soln_dir
         wave = []
@@ -129,7 +139,13 @@ class Subtraction:
         return sorted(os.path.basename(p) for p in glob.glob(f"{self.obs_dir}/Visit*") if os.path.isdir(p))
 
     def _frame_paths(self, visit):
-        return sorted(glob.glob(f"{self.obs_dir}/{visit}/**/*.fits", recursive=True))
+        out = []
+        for p in sorted(glob.glob(f"{self.obs_dir}/{visit}/**/*.fits", recursive=True)):
+            m = re.search(r'frmid[_-]?(\d+)', os.path.basename(p))
+            if m and int(m.group(1)) in self.skip:
+                continue
+            out.append(p)
+        return out
 
     # ------------------ Reduction ------------------
 
@@ -139,47 +155,71 @@ class Subtraction:
         resid = img - medf
         mad = np.median(np.abs(resid - np.median(resid))) + 1e-9
         return resid > self.HOT_SIGMA * 1.4826 * mad, medf
+    
+    def _build_regions(self, nx, row_shift=0.0, sci_grow=0.0, row_tilt=0.0):
+        """Fixed geometric science/dark bands (cute_mars2025 geometry). row_shift moves
+        every edge up(+)/down(-); sci_grow widens the science box."""
+        s, g = row_shift, sci_grow
+        y1_sc, y2_sc = 37 - 1 + s - g, 69 - 1 + s - g   # science lower edge (left, right)
+        y3_sc, y4_sc = 59 - 1 + s + g, 88 - 1 + s + g   # science upper edge
+        y1_dk, y2_dk = 7 - 1 + s - g, 39 - 1 + s - g    # dark lower edge
+        y3_dk, y4_dk = 29 - 1 + s + g, 58 - 1 + s + g   # dark upper edge
+        x_left  = nx - 1 - (52 - 1)
+        x_right = nx - 1 - (2099 - 1)
+        span = x_right - x_left
+        xval = np.arange(nx - 2100, nx - 52, 1, dtype=int)
+        tilt = row_tilt * (xval - xval[len(xval) // 2])          # extra slope about mid-column
+        sci_lo = y1_sc + ((y2_sc - y1_sc) / span) * (xval - x_left) + tilt
+        sci_hi = y3_sc + ((y4_sc - y3_sc) / span) * (xval - x_left) + tilt
+        dk_lo  = y1_dk + ((y2_dk - y1_dk) / span) * (xval - x_left) + tilt
+        dk_hi  = y3_dk + ((y4_dk - y3_dk) / span) * (xval - x_left) + tilt
+        return xval, sci_lo, sci_hi, dk_lo, dk_hi
 
-    def _trace_model(self, img):
-        """Smooth trace CENTER and WIDTH (sigma) per column, robust to the hot-pixel
-        field. Hot-suppressed (median along dispersion), band-limited first moment =
-        center, second moment = width; each fit with a brightness-weighted, sigma-
-        clipped polynomial so faint columns inherit the trace from the bright ones."""
-        ny, nx = img.shape; rows = np.arange(ny)
-        m = median_filter(img, size=(1, 7), mode='nearest')       # suppress hot pixels
-        s_img = np.clip(m - np.median(m, axis=0), 0, None)
-        lo, hi = self.TRACE_BAND
-        w = s_img * ((rows >= lo) & (rows <= hi))[:, None]
-        tot = w.sum(0)
-        cen = (rows[:, None] * w).sum(0) / np.clip(tot, 1e-9, None)
-        wid = np.full(nx, 3.0)                          # de-biased width: iterate the moment
-        for _ in range(3):
-            near = np.abs(rows[:, None] - cen[None, :]) <= 2.5 * wid[None, :]
-            wv = w * near
-            var = (wv * (rows[:, None] - cen[None, :]) ** 2).sum(0) / np.clip(wv.sum(0), 1e-9, None)
-            wid = np.sqrt(np.clip(var, 0.25, None)) / 0.90     # /0.90 corrects the ±2.5σ truncation
-        x = np.arange(nx, dtype=float)
-        thr = np.percentile(tot, 20)
-        def rfit(y, deg=2):
-            good = tot > thr
-            p = np.polyfit(x[good], y[good], deg, w=np.sqrt(tot[good]))
-            for _ in range(3):
-                r = y - np.polyval(p, x)
-                s = 1.4826 * np.median(np.abs(r[good] - np.median(r[good]))) + 1e-9
-                good = (tot > thr) & (np.abs(r) < 3 * s)
-                p = np.polyfit(x[good], y[good], deg, w=np.sqrt(tot[good]))
-            return np.polyval(p, x)
-        center = rfit(cen)
-        sigma  = np.clip(rfit(wid), 0.8, 3.5)       # cap < sep/(2·KSIG) keeps science & dark apart
-        return center, sigma
+    def _measure_trace(self, img, xval, sci_lo, sci_hi, nbin=12, frac=0.5):
+        """Trace offset AND slope (relative to the nominal band) from binned median
+        centroids. Hot-suppressed and robust on faint targets. Returns
+        (row_shift_at_center, extra_slope, fwhm); (0,0,0) if no signal is found."""
+        if self.planet == 'uranus':
+            nbin=6
+        m = median_filter(img, size=(1, 7), mode='nearest')     # suppress hot pixels
+        rows = np.arange(img.shape[0])
+        edges = np.linspace(xval[0], xval[-1], nbin + 1).astype(int)
+        bc, bcen, bw = [], [], []
+        for k in range(nbin):
+            lo, hi = edges[k], edges[k + 1]
+            prof = np.median(m[:, lo:hi], axis=1).astype(float)
+            prof -= np.median(prof); prof = np.clip(prof, 0, None)
+            if prof.max() <= 0:
+                continue
+            mask = prof >= frac * prof.max()
+            wgt = np.where(mask, prof, 0.0)
+            bc.append(0.5 * (lo + hi)); bcen.append((rows * wgt).sum() / wgt.sum()); bw.append(mask.sum())
+        if len(bc) < 2:
+            return 0.0, 0.0, 0.0
+        bc = np.array(bc, float); bcen = np.array(bcen, float)
+        a, b = np.polyfit(bc, bcen, 1)                          # measured center = a*col + b
+        nom_mid = 0.5 * (sci_lo + sci_hi)
+        i_mid = len(xval) // 2; x_mid = xval[i_mid]
+        nom_slope = (nom_mid[-1] - nom_mid[0]) / (xval[-1] - xval[0])
+        offset = (a * x_mid + b) - nom_mid[i_mid]
+        dslope = a - nom_slope
+        return offset, dslope, float(np.median(bw))
 
-    def _region_rows(self, cen_x, sig_x):
-        k, sep = self.KSIG, self.cfg['bkg_sep']
-        half = k * sig_x                                   # SAME half-width for both regions
-        sci_lo = np.round(cen_x - half).astype(int); sci_hi = np.round(cen_x + half).astype(int)
-        dkm = cen_x - sep
-        dk_lo = np.round(dkm - half).astype(int);    dk_hi = np.round(dkm + half).astype(int)
-        return sci_lo, sci_hi, dk_lo, dk_hi
+    def _regions(self, img):
+        nx = img.shape[1]
+        xval, sci_lo, sci_hi, _, _ = self._build_regions(nx)                 # nominal
+        off, dslope, fwhm = (self._measure_trace(img, xval, sci_lo, sci_hi)
+                             if self.TRACK else (0.0, 0.0, 0.0))
+        i_mid = len(xval) // 2
+        h0 = 0.5 * (sci_hi[i_mid] - sci_lo[i_mid])
+        if self.SCI_HALF is not None:
+            target_half = self.SCI_HALF
+        elif self.WIDEN and fwhm > 0:
+            target_half = self.APERTURE * (fwhm / 2.0)
+        else:
+            target_half = h0
+        sci_grow = max(target_half - h0, 1 - h0)
+        return self._build_regions(nx, off, sci_grow, dslope)
 
     def _to_flux(self, dn, exptime):
         wave_cm = self.wv_soln * 1.0e-8
@@ -276,25 +316,30 @@ class Subtraction:
         nx, nrows = img.shape[1], img.shape[0]
         xcol = np.arange(nx - self.XLO_OFF, nx - self.XHI_OFF)        # 2048 science cols
         hot, medf = self._hot_mask(img)
-        cen_full, sig_full = self._trace_model(img)
+        img, exptime = self._load_frame(path)
+        nx, nrows = img.shape[1], img.shape[0]
+        hot, medf = self._hot_mask(img)
         clean = img.astype(float).copy()
-        clean[hot] = medf[hot]          # estimate EVERY hot pixel from its dispersion neighbors
+        clean[hot] = medf[hot]          # estimate every hot pixel (science & dark) from dispersion neighbors
 
-        cen_x = cen_full[xcol]
-        sig_x = sig_full[xcol]
+        xcol, sci_lo, sci_hi, dk_lo, dk_hi = self._regions(img)   # cute_mars2025-style regions
 
-        # --- diagnostic (interactive only): raw vs inpainted + trace ---
+        # --- diagnostic (interactive only): raw vs inpainted + regions ---
         if not self.save:
             import matplotlib.pyplot as _plt
-            print(f"  hot fraction = {100*hot.mean():.1f}%  | cen range {cen_full[xcol].min():.1f}-{cen_full[xcol].max():.1f}")
+            print(f"  hot fraction = {100*hot.mean():.1f}%")
+            if self.planet == 'uranus':
+                _ref = median_filter(img, size=(1, 7))       # suppress hot pixels for the faint trace
+                _v = np.percentile(_ref, [50, 99.5])
+            else:
+                _v = np.percentile(img, [20, 99])
             _f, _ax = _plt.subplots(1, 2, figsize=(13, 4))
             for _a, _im, _t in ((_ax[0], img, 'raw'), (_ax[1], clean, 'inpainted')):
-                _v = np.percentile(img, [20, 99])
                 _a.imshow(_im, origin='lower', aspect='auto', vmin=_v[0], vmax=_v[1])
-                _a.plot(xcol, cen_x, 'r-', lw=0.8); _a.set_title(_t)
+                _a.plot(xcol, sci_lo, 'r-', lw=0.7); _a.plot(xcol, sci_hi, 'r-', lw=0.7)
+                _a.plot(xcol, dk_lo, 'y-', lw=0.7);  _a.plot(xcol, dk_hi, 'y-', lw=0.7)
+                _a.set_title(_t)
             _plt.show()
-    
-        sci_lo, sci_hi, dk_lo, dk_hi = self._region_rows(cen_x, sig_x)
         clamp = lambda v: int(np.clip(v, 0, nrows))
         nhot_sci = np.array([hot[clamp(sci_lo[i]):clamp(sci_hi[i]), xcol[i]].sum() for i in range(len(xcol))])
         nhot_dk  = np.array([hot[clamp(dk_lo[i]):clamp(dk_hi[i]),  xcol[i]].sum() for i in range(len(xcol))])
@@ -340,8 +385,13 @@ class Subtraction:
     def plot_regions(self, R, out, title):
         img = R['img']; x = R['xcol']
         fig, ax = plt.subplots(figsize=(10, 4.5))
-        vmn, vmx = np.percentile(img, [20, 99])
-        ax.imshow(img, origin='lower', aspect='auto', vmin=vmn, vmax=vmx, cmap='viridis')
+        if self.planet == 'uranus':
+            disp = median_filter(img, size=(1, 7))       # suppress hot pixels for the faint trace
+            vmn, vmx = np.percentile(disp, [50, 99.5])   # stretch to background, not the spikes
+        else:
+            disp = img
+            vmn, vmx = np.percentile(img, [20, 99])      # original stretch
+        ax.imshow(disp, origin='lower', aspect='auto', vmin=vmn, vmax=vmx, cmap='viridis')
         ax.plot(x, R['sci_lo'], 'r-', lw=1); ax.plot(x, R['sci_hi'], 'r-', lw=1, label='science')
         ax.plot(x, R['dk_lo'], 'y-', lw=1); ax.plot(x, R['dk_hi'], 'y-', lw=1, label='dark')
         ax.legend(loc='upper right'); ax.set_title(title)

@@ -35,3 +35,7 @@ Use that profile to define the extraction regions and "outlier" values
 Make sure the flux is being averaged,
 and the difference in visit 1's (60s) exposure time is accounted for since
 the rest of the visits have a 100s exposure time. (ALREADY DONE)
+==============
+
+put the old region detection back (rip gaussian)
+dolon email about dust

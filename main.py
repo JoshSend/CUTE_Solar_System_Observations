@@ -1,5 +1,5 @@
 """
-Driver for subtraction logic that can be applied to all visits for all planets.
+Driver for subtraction and albedo logic that can be applied to all visits for all planets.
 
 @author: jose5987
 """
@@ -7,13 +7,12 @@ Driver for subtraction logic that can be applied to all visits for all planets.
 from pathlib import Path
 
 utils_dir = Path(__file__).parent / 'utils'    # directory for main utilities folder
-from utils.subtraction import (
-    Subtraction,  # import Subtraction class from subtraction.py
-)
+from utils.albedo import Albedo
+from utils.subtraction import Subtraction
 
-Planet:str = "Mars"         # Mars | Jupiter | Uranus
+Planet:str = "Uranus"         # Mars | Jupiter | Uranus
 MODE:str   = "subtract"     # subtract | albedo; computes subtraction or albedo
-SAVE:bool  = True           # True: writes to output; False: Show on screen
+SAVE:bool  = False          # True: writes to output; False: Show on screen
 
 def main():
 
@@ -40,7 +39,13 @@ def main():
         sub.run_spectra() # computes 1D spectra; plots + generates CSVs
 
     elif MODE.lower() == 'albedo':
-        print("That's super not finished yet.")
+        alb = Albedo(
+            planet       = Planet.lower(),
+            obs_dir      = base_dir / 'CUTE_observations',
+            output_dir   = base_dir / 'outputs',
+            save         = SAVE, 
+        )
+        alb.run_spectra()
 
     else:
         print("that's not finished yet.")
