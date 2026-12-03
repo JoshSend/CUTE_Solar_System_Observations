@@ -11,17 +11,18 @@ Assumes exposure time is 100s constant
 @author: jose5987
 """
 
-#from pathlib import Path
-
 import os, re, glob, csv
 import numpy as np
 import astropy.units as u
 from astropy.io import fits
 from astropy.nddata import CCDData, StdDevUncertainty
-from scipy.ndimage import median_filter
+from scipy.ndimage import median_filter, gaussian_filter1d
 import matplotlib 
 #matplotlib.use('Agg')
+from matplotlib.animation import FuncAnimation, PillowWriter
 import matplotlib.pyplot as plt
+# Turn off matplotlib's auto interpolation for all images
+plt.rcParams['image.interpolation'] = 'none'
 
 # --- specreduce / specutils ---
 from specreduce.tracing import FitTrace
@@ -52,6 +53,13 @@ BRIGHTEST = {
     'uranus': BRIGHTEST_URANUS,
     'jupiter': BRIGHTEST_JUPITER
 }
+# ---- Earth-Planet distances ----
+MARS_EARTH_AU = {
+    'Visit1': 0.69, 'Visit2': 0.64, 'Visit3': 0.65, 'Visit4': 0.67,
+    'Visit5': 0.69, 'Visit7': 0.77, 'Visit8': 0.87, 'Visit9': 1.12,
+}
+URANUS_EARTH_AU = {}
+JUPITER_EARTH_AU = {}
 
 class Subtraction:
 
@@ -59,6 +67,7 @@ class Subtraction:
     FIT  = True      # True: fits flux to brightest frames
     FIT_METHOD = 'linear'      # 'linear' | 'scale' | 'ratio' | 'median'
     FIT_BAND   = (2490, 3250)  # wavelength band the fit is computed over
+    NORMALIZE  = True      # Normalize each visit to account for the change in distance between CUTE and the planet.
 
     # ---- instrument constants ----
     GAIN        = 1.5          # e-/DN
@@ -91,8 +100,9 @@ class Subtraction:
     # BKG_WIDTH    = 15          # dark-strip height (rows)
     # APER_WIDTH   = 18          # science aperture height fed to Horne (≈6σ)
 
-    def __init__(self,planet:str, output_dir:str, obs_dir:str,
-                 wv_soln_dir:str, eff_area_dir:str, save:bool = False,):
+    def __init__(self, planet: str, output_dir: str, obs_dir: str,
+                 wv_soln_dir: str, eff_area_dir: str, save: bool = False,
+                 brightest=None, skip=None, earth_au=None, sun_au=None, phase_angle=None):
         self.save         = save
         self.planet       = planet                  # selected planet
         self.output_dir   = output_dir              # output directory for CSV and images
@@ -104,10 +114,13 @@ class Subtraction:
         self.wv_soln  = self._get_wv_soln()         # wavelength solution array
         self.eff_area = self._get_effective_area()  # effective area array
 
-        self.brightest = BRIGHTEST.get(planet, {})
+        # ---- per-planet data passed in from main.py ----
+        self.brightest   = brightest or {}
+        self.skip        = skip or set()
+        self.earth_au    = earth_au or {}
+        self.sun_au      = sun_au or {}
+        self.phase_angle = phase_angle or {}
         self._bright_cache = {}
-
-        self.skip = SKIP_FRMID.get(planet, set())
 
     def _get_wv_soln(self):
         path = self.wv_soln_dir
@@ -244,7 +257,7 @@ class Subtraction:
             print(f"  {visit}: brightest frame {fid} not found; FIT skipped for this visit")
             self._bright_cache[visit] = None
             return None
-        self._bright_cache[visit] = self.extract(path)['spec'].flux.value
+        self._bright_cache[visit] = self.extract(path, diag=False)['spec'].flux.value
         return self._bright_cache[visit]
 
     def _apply_fit(self, spec, bright_flux):
@@ -262,6 +275,21 @@ class Subtraction:
         else:  # 'median'
             a, b = float(np.median(y) / np.median(x)), 0.0
         return Spectrum(spectral_axis=spec.spectral_axis, flux=(a * flux + b) * spec.flux.unit)
+
+    def _norm_factor(self, visit):
+        """Distance normalization to a common 1 AU geometry so visits are comparable:
+        multiply by (Earth-planet AU)^2 (undoes 1/Delta^2) and (Sun-planet AU)^2 (undoes
+        the 1/d_sun^2 drop in incident sunlight). Missing distances are skipped."""
+        if not self.NORMALIZE:
+            return 1.0
+        f = 1.0
+        de = self.earth_au.get(visit)
+        ds = self.sun_au.get(visit)
+        if de is not None:
+            f *= float(de) ** 2
+        if ds is not None:
+            f *= float(ds) ** 2
+        return f
 
     def _profile_inpaint(self, img, hot, cen):
         """Replace each hot pixel with an estimate from an empirical cross-dispersion
@@ -310,7 +338,7 @@ class Subtraction:
                 out[dlo:dhi, c] = dcol
         return out
 
-    def extract(self, path):
+    def extract(self, path, diag:bool=True):
         """One frame -> specutils Spectrum + region edges + per-region hot counts."""
         img, exptime = self._load_frame(path)
         nx, nrows = img.shape[1], img.shape[0]
@@ -325,7 +353,7 @@ class Subtraction:
         xcol, sci_lo, sci_hi, dk_lo, dk_hi = self._regions(img)   # cute_mars2025-style regions
 
         # --- diagnostic (interactive only): raw vs inpainted + regions ---
-        if not self.save:
+        if diag and not self.save:
             import matplotlib.pyplot as _plt
             print(f"  hot fraction = {100*hot.mean():.1f}%")
             if self.planet == 'uranus':
@@ -354,6 +382,8 @@ class Subtraction:
                           flux=flux * u.Unit('1e-9 erg s-1 cm-2 AA-1'))
         return dict(spec=spec, img=img, xcol=xcol, nhot_sci=nhot_sci, nhot_dk=nhot_dk,
                     sci_lo=sci_lo, sci_hi=sci_hi, dk_lo=dk_lo, dk_hi=dk_hi)
+
+
 
     # ------------------ Outputs ------------------
     @staticmethod
@@ -407,19 +437,85 @@ class Subtraction:
             for row in zip(w, fl, R['nhot_sci'], R['nhot_dk']):
                 wr.writerow([f"{row[0]:.6e}", f"{row[1]:.6e}", int(row[2]), int(row[3])])
 
+    def _grid_gif(self, visit_specs, fps=2):
+        """Animated grid, one panel per visit, stepping through each visit's (fitted)
+        frames. Mars -> 4-wide grid; Uranus -> 2 side by side; Jupiter skipped."""
+        if self.planet == 'jupiter':
+            return
+        visits = [v for v in sorted(visit_specs) if visit_specs[v]]
+        if not visits:
+            return
+        ncols = 2 if self.planet == 'uranus' else 4
+        n_panels = len(visits)
+        nrows = int(np.ceil(n_panels / ncols))
+        n_anim = max(len(visit_specs[v]) for v in visits)
+        cmap = plt.colormaps.get_cmap('tab10')
+        colors = {v: cmap(i % 10) for i, v in enumerate(visits)}
+        wave = self.wv_soln
+        band = (wave >= 2500) & (wave <= 3300)
+        ymax = max(np.nanmax(gaussian_filter1d(fl, 6)[band])
+                   for v in visits for _, fl in visit_specs[v])
+        ylim = (0.0, 1.15 * ymax)
+        fig, axes = plt.subplots(nrows, ncols, figsize=(4 * ncols, 3 * nrows),
+                                 squeeze=False, constrained_layout=True)
+        axf = axes.ravel()
+        for ax in axf[n_panels:]:
+            ax.axis('off')
+        fig.suptitle(f"{self.planet.capitalize()} NUV Spectra with CUTE", fontsize=16)
+
+        def draw(i):
+            for ax, v in zip(axf, visits):
+                ax.clear()
+                frames = visit_specs[v]
+                frmid, fl = frames[min(i, len(frames) - 1)]      # hold last for shorter visits
+                ax.plot(wave, gaussian_filter1d(fl, 6), color=colors[v], lw=1.5)
+                ax.set_xlim(2500, 3300); ax.set_ylim(ylim)
+                ax.set_xticks(np.arange(2500, 3301, 100))
+                ax.set_xlabel('Wavelength (\u00c5)', fontsize=9)
+                ax.set_ylabel(r'Flux (10$^{-9}$ erg s$^{-1}$ cm$^{-2}$ \u00c5$^{-1}$)', fontsize=8)
+                ax.set_title(f"{v} frmid {frmid}", fontsize=9)
+                ax.tick_params()
+                ax.grid(True, ls='--', lw=0.4, alpha=0.5)
+
+        anim = FuncAnimation(fig, draw, frames=n_anim, interval=1000 / fps)
+        os.makedirs(self.output_dir, exist_ok=True)
+        out = os.path.join(self.output_dir, f"grid_spectra{self._fit_tag()}.gif")
+        anim.save(out, writer=PillowWriter(fps=fps))
+        plt.close(fig)
+        print(f"Saved {out}")
+
+# =============================================================================
+
     def run_spectra(self):
-        """For every frame of every visit: 1-D spectrum PNG, trace-region PNG, CSV."""
-        for visit in self._visits():
+        """For every frame of every visit: 1-D spectrum PNG, trace-region PNG, CSV.
+        When SAVE, also write the per-visit grid animation at the end."""
+        from tqdm import tqdm
+        visits = self._visits()
+        total = sum(len(self._frame_paths(v)) for v in visits)
+        visit_specs = {}
+        bar = tqdm(total=total, desc=f"{self.planet.capitalize()} spectra", unit="frame")
+        for visit in visits:
             vdir = os.path.join(self.output_dir, visit)
             bflux = self._brightest_flux(visit) if self.FIT else None
+            visit_specs[visit] = []
             for p in self._frame_paths(visit):
                 R = self.extract(p)
                 stem  = self._stem(p)                  # plain stem -> plot title
                 fstem = stem + self._fit_tag()         # tagged stem -> filenames
                 if bflux is not None:
                     R['spec'] = self._apply_fit(R['spec'], bflux)
-                ttl = f"{self.planet.capitalize()} - {visit} {stem}"     # no fit tag
+                nf = self._norm_factor(visit)
+                if nf != 1.0:
+                    R['spec'] = Spectrum(spectral_axis=R['spec'].spectral_axis,
+                                         flux=R['spec'].flux * nf)
+                ttl = f"{self.planet.capitalize()} - {visit} {stem}"
                 self.plot_spectrum(R, os.path.join(vdir, f"{fstem}_spectrum.png"), ttl)
                 self.plot_regions(R,  os.path.join(vdir, f"{fstem}_regions.png"),  ttl)
                 self.save_csv(R,      os.path.join(vdir, f"{fstem}.csv"))
-                print(f"  {visit} {stem}: sci_hot={R['nhot_sci'].sum()} dk_hot={R['nhot_dk'].sum()}")
+                m = re.search(r'(\d+)', stem)
+                visit_specs[visit].append((m.group(1) if m else stem, R['spec'].flux.value))
+                tqdm.write(f"  {visit} {stem}: sci_hot={R['nhot_sci'].sum()} dk_hot={R['nhot_dk'].sum()}")
+                bar.update(1)
+        bar.close()
+        if self.save:
+            self._grid_gif(visit_specs)

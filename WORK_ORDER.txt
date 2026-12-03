@@ -1,41 +1,24 @@
-Errors are standard deviations on y axis
-
 Latest MRO optical dust depth is Feb 2023 to Nov 2024,
-outside of CUTE Mars observations
-
-==============================================
+outside of CUTE Mars observations (currently published)
 
 Observations on these particular dates
 Dust and ice map for those days
 
-==============================================
-
-Ask about journals for CUTE paper
-
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-
-Instead of removing hotpix, replace.
-Match with gaussian distribution of the column (profile of data)
-plot pix values along col, fit gaussian func, replace with func value
-
-Visit1 has 60s exposure time, normalize to 100s exposure
-
-
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-Fitting a guassian to raw spectra
-using that profile to def extraction regions and "outlier" values
-
-Averaging flux? divide by # of pixels include, per pix avg
-
-=================================================
-=================================================
-Plot the raw spectra data and fit a gaussian curve to it
-Use that profile to define the extraction regions and "outlier" values
-
-Make sure the flux is being averaged,
-and the difference in visit 1's (60s) exposure time is accounted for since
-the rest of the visits have a 100s exposure time. (ALREADY DONE)
-==============
 
 put the old region detection back (rip gaussian)
 dolon email about dust
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+For 12/3/2026
+To-Do:
+    Print AGU poster
+    Provide update and summary of work
+        done this semester on CUTE
+    
+    Implement Albedo calculations to
+        Uranus and Jupiter workflows
+        (diagnostic plots?)
+    
+    Interview w/ Meghan
+    LASP Student Research Interview
