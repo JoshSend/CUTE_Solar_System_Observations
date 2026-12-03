@@ -52,7 +52,7 @@ from cute_mars2025 import CuteReference, CuteObservation, load_observation, _get
 #                  DEPRECATED
 #                :
 
-MODE = 'flux_dist'
+MODE = 'reflect_all'
 
 # save figures/GIFs to the output folder
 SAVE = False
