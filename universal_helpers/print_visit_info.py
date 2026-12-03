@@ -9,7 +9,7 @@ from skyfield.api import Loader
 from pathlib import Path
 
 # ---- select the planet ----
-PLANET = "Uranus"          # Mars | Uranus | Jupiter
+PLANET = "Jupiter"          # Mars | Uranus | Jupiter
 
 # ---- per-planet visit start times (UTC): (year, month, day, hour, minute, second) ----
 UTC_DATES = {
@@ -28,8 +28,10 @@ UTC_DATES = {
         'Visit5': (2024, 10, 21, 5, 48, 36),
     },
     'jupiter': {
-        # fill in when available
-    },
+        'Visit1': (2026, 1, 25, 16, 46, 35),
+        'Visit4': (2026, 2, 19, 23, 21, 10),
+        'Visit7': (2026, 3, 13, 1, 7, 47),
+    }
 }
 
 # ---- ephemeris ----
