@@ -10,9 +10,13 @@ utils_dir = Path(__file__).parent / 'utils'    # directory for main utilities fo
 from utils.albedo import Albedo
 from utils.subtraction import Subtraction
 
-Planet:str = "Uranus"         # Mars | Jupiter | Uranus
-MODE:str   = "subtract"     # subtract | albedo; computes subtraction or albedo
+# Notes:
+#   For "albedo" mode to work, the spectra data must have MEAN = False and NORMALIZE = True
+Planet:str = "Mars"         # Mars | Jupiter | Uranus
+MODE:str   = "albedo"     # subtract | albedo; computes subtraction or albedo
 SAVE:bool  = True          # True: writes to output; False: Show on screen
+
+# ===================================================================================
 
 def main():
 
@@ -71,14 +75,14 @@ def main():
     root_dir    = Path(__file__).parent
     base_dir    = root_dir / f'{Planet.capitalize()}_analysis_2026'
 
+    p = Planet.lower()
     if MODE.lower() == 'subtract':
-        if Planet.lower() == 'jupiter':
+        if p == 'jupiter':
             eff_area_dir = utils_dir / 'cute_recalculated_effa_2026.txt'
         else:
             eff_area_dir = utils_dir / 'cute_recalculated_effa_2025.txt'
 
         # Initialize subtraction class
-        p = Planet.lower()
         sub = Subtraction(
             planet       = p,
             obs_dir      = base_dir / 'CUTE_observations',
@@ -96,11 +100,11 @@ def main():
 
     elif MODE.lower() == 'albedo':
         alb = Albedo(
-            planet       = Planet.lower(),
+            planet       = p,
             obs_dir      = base_dir / 'CUTE_observations',
             output_dir   = base_dir / 'outputs' / 'Albedo',
             csv_dir      = base_dir / 'outputs'/ 'Spectra',
-            sol_dir      = base_dir / 'Solar_Spectra',
+            sol_dir      = base_dir / 'Solar_spectra',
             save         = SAVE,
             brightest    = BRIGHTEST.get(p, {}),
             skip         = SKIP_FRMID.get(p, set()),

@@ -63,7 +63,7 @@ JUPITER_EARTH_AU = {}
 
 class Subtraction:
 
-    MEAN = True      # True: per-pixel aperture mean (current). False: aperture sum (cute_mars2025 scale)
+    MEAN = False      # True: per-pixel aperture mean (current). False: aperture sum (cute_mars2025 scale)
     FIT  = True      # True: fits flux to brightest frames
     FIT_METHOD = 'linear'      # 'linear' | 'scale' | 'ratio' | 'median'
     FIT_BAND   = (2490, 3250)  # wavelength band the fit is computed over

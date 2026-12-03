@@ -1,45 +1,294 @@
 """
-Albedo Calculation logic for main.py that is able to applied to ALL planets
-in the CUTE solar system observation campaign.
+Albedo (geometric reflectance / I-over-F) logic for main.py, applicable to ALL
+planets in the CUTE solar-system observation campaign.
+
+It reads what the rest of the pipeline already wrote to disk -- it does NOT
+re-extract from FITS:
+
+  csv_dir : the per-frame 1-D flux CSVs written by subtraction.py, laid out as
+            <csv_dir>/<Visit>/frmid_<id>[_FIT-<method>].csv
+            columns: wave(A), flux(1e-9 erg/s/cm^2/A), n_hotsci, n_hotdk
+            For each visit the BRIGHTEST frame (from the `brightest` dict) is used.
+  sol_dir : the solar spectra written by utils/sun_rotation.py, as
+            <sol_dir>/<visit>_solar_spectrum.csv
+            columns: wavelength_nm, irradiance_at_<planet>, irradiance_1au, unc
+
+For each visit it forms the reflected-light ratio
+    p*Phi(a) = F_CUTE / F_solar_predicted,
+divides out the Lambert phase function (and, if slit offsets are supplied, the
+slit-filling fraction) to recover the geometric albedo p, fits a smooth albedo
+curve, and writes a fitted-albedo CSV + PNG per visit plus a grid PNG.
+
+IMPORTANT -- two settings must mirror how subtraction.py produced the CSVs:
+  * subtraction.MEAN must be False (aperture SUM, the cute_mars2025 flux-density
+    scale). With MEAN=True the flux is a per-pixel average and p comes out too
+    small by the aperture row count.
+  * FLUX_IS_NORMALIZED below must equal subtraction.NORMALIZE. subtraction's
+    distance normalization multiplies each frame by Delta^2 * d_sun^2 (common 1
+    AU geometry); the solar prediction here is built in whichever frame matches,
+    so the distance terms cancel exactly either way.
 
 @author: jose5987
 """
 
-# ---- Mars-Earth-Sun Geometry ----
-# Mars-Earth distance in AU
-MARS_EARTH_AU = {
-    'Visit1': 0.69, 'Visit2': 0.64, 'Visit3': 0.65, 'Visit4': 0.67,
-    'Visit5': 0.69, 'Visit7': 0.77, 'Visit8': 0.87, 'Visit9': 1.12,
-}
-# Mars-Sun (heliocentric) distance in AU per visit
-MARS_SUN_AU = {
-    'Visit1': None, 'Visit2': None, 'Visit3': None, 'Visit4': None,
-    'Visit5': None, 'Visit7': None, 'Visit8': None, 'Visit9': None,
-}
-MARS_PHASE_ANGLE = {
-    'Visit1': 20.05, 'Visit2': 4.22, 'Visit3': 3.72, 'Visit4': 9.56,
-    'Visit5': 14.75, 'Visit7': 23.45, 'Visit8': 29.26, 'Visit9': 35.72,
-}
-# ---- Uranus-Earth-Sun Geometry ----
-URANUS_EARTH_AU = {}
-URANUS_SUN_AU = {}
-URANUS_PHASE_ANGLE = {}
-# ---- Jupiter-Earth-Sun Geometry ----
-JUPITER_EARTH_AU = {}
-JUPITER_SUN_AU = {}
-JUPITER_PHASE_ANGLE = {}
+import os
+import re
+import glob
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.ticker as ticker
+from numpy.polynomial import legendre as _Leg
+from scipy.ndimage import maximum_filter1d, gaussian_filter1d, median_filter
 
+# ----------------------------- constants -----------------------------
+AU_KM     = 1.495978707e8
+ARCSEC    = 206264.806
+W_TO_CGS  = 100.0        # 1 W/m^2/nm = 100 erg/s/cm^2/A
+CUTE_UNIT = 1e-9         # CUTE flux stored in units of 1e-9 erg/s/cm^2/A
+
+# equatorial radii (km) -> apparent disk size and the 1/Delta^2 dilution
+R_BODY_KM = {'mars': 3389.5, 'uranus': 25362.0, 'jupiter': 69911.0}
+R_BODY_AU = {p: r / AU_KM for p, r in R_BODY_KM.items()}   # mars -> 2.266e-5
+
+# CUTE slit outline in the slit frame (arcsec): px = across-slit, py = along-slit
+SLIT_PX = [-60., 60., 60., 30., 30., 15., 15., -15., -15., -30., -30., -60., -60.]
+SLIT_PY = [-591.807, -591.807, -351.805, -351.805, 351.805, 351.805, 680.817,
+           680.817, 351.805, 351.805, -351.805, -351.805, -591.807]
+
+
+# ----------------------- shared signal helpers -----------------------
+def smooth(y, box_pts):
+    box = np.ones(box_pts) / box_pts
+    return np.convolve(y, box, mode="same")
+
+def _gsmooth(y, fwhm_pix):
+    """Gaussian-smooth y by a kernel of the given FWHM in pixels."""
+    sigma = max(fwhm_pix / 2.3548, 1e-6)
+    half = int(np.ceil(4 * sigma))
+    x = np.arange(-half, half + 1)
+    k = np.exp(-0.5 * (x / sigma) ** 2); k /= k.sum()
+    return np.convolve(y, k, mode='same')
+
+def _degrade_to_R(wave, flux, R_from, R_to):
+    """Convolve from resolving power R_from down to R_to (constant R = constant
+    width in ln-lambda). Returns flux unchanged if R_to >= R_from."""
+    flux = np.asarray(flux, float)
+    if R_to >= R_from:
+        return flux.copy()
+    lnw = np.log(wave)
+    lnu = np.linspace(lnw[0], lnw[-1], len(wave))
+    dln = lnu[1] - lnu[0]
+    fu = np.interp(lnu, lnw, flux)
+    fwhm_lnw = np.sqrt((1.0 / R_to) ** 2 - (1.0 / R_from) ** 2)
+    fs = _gsmooth(fu, fwhm_lnw / dln)
+    return np.interp(lnw, lnu, fs)
+
+def _xcorr_shift(wave, a, b, max_lag_pix=40, cont_fwhm_pix=120.0):
+    """Wavelength shift (Angstrom) that best aligns template `b` to spectrum `a`,
+    from a high-passed integer-lag cross-correlation with parabolic refinement.
+    Apply as:  b_aligned = np.interp(wave - shift, wave, b)"""
+    hp = lambda y: np.nan_to_num(y - _gsmooth(y, cont_fwhm_pix))
+    A, B = hp(a), hp(b)
+    lags = np.arange(-max_lag_pix, max_lag_pix + 1)
+    cc = np.array([np.sum(A * np.roll(B, k)) for k in lags], float)
+    i = int(np.argmax(cc)); dpix = float(lags[i])
+    if 0 < i < len(cc) - 1:
+        y0, y1, y2 = cc[i-1], cc[i], cc[i+1]; den = y0 - 2*y1 + y2
+        if den != 0:
+            dpix = lags[i] + 0.5 * (y0 - y2) / den
+    return dpix * float(np.median(np.diff(wave)))
+
+def _lambert_phase(alpha_deg):
+    """Integral phase function of a Lambert sphere, normalized to 1 at alpha=0:
+       Phi(a) = [sin a + (pi - a) cos a] / pi."""
+    a = np.radians(float(alpha_deg))
+    return (np.sin(a) + (np.pi - a) * np.cos(a)) / np.pi
+
+
+# --------------------------- disk / slit ------------------------------
+def body_radius_arcsec(planet, earth_au):
+    """Apparent radius (arcsec) of `planet` at Earth distance Delta (AU)."""
+    return R_BODY_KM[planet] / (float(earth_au) * AU_KM) * ARCSEC
+
+def slit_fill_fraction(planet, across_arcsec, along_arcsec, earth_au,
+                       n=40000, seed=0):
+    """Geometric fraction of the planet's disk that falls inside the CUTE slit.
+    Uniform-brightness full disk centred at (across, along) in the slit frame;
+    phase illumination is handled separately by the Lambert phase function."""
+    from matplotlib.path import Path as _Path
+    rho = body_radius_arcsec(planet, earth_au)
+    rng = np.random.default_rng(seed)
+    t = rng.uniform(0, 2 * np.pi, n)
+    r = rho * np.sqrt(rng.uniform(0, 1, n))
+    pts = np.column_stack([across_arcsec + r * np.cos(t),
+                           along_arcsec + r * np.sin(t)])
+    poly = _Path(np.column_stack([SLIT_PX, SLIT_PY]))
+    return float(poly.contains_points(pts).mean())
+
+
+# --------------------------- albedo fits ------------------------------
+def continuum_bins(wave, refl, solar, bin_A=100.0, env_win_A=25.0,
+                   clean_frac=0.85, min_pts=5):
+    """Continuum albedo: bin `refl` only where the SOLAR spectrum is near its local
+    continuum (line-free). Returns (bin_center, albedo_median, albedo_err)."""
+    refl = np.asarray(refl, float); solar = np.asarray(solar, float)
+    dl = float(np.median(np.diff(wave)))
+    win = max(int(round(env_win_A / dl)), 3)
+    envelope = gaussian_filter1d(maximum_filter1d(solar, win), win / 2.0)
+    clean = np.isfinite(refl) & np.isfinite(solar) & (solar >= clean_frac * envelope)
+    edges = np.arange(wave[0], wave[-1] + bin_A, bin_A)
+    wb, pb, eb = [], [], []
+    for i in range(len(edges) - 1):
+        sel = clean & (wave >= edges[i]) & (wave < edges[i + 1])
+        k = int(sel.sum())
+        if k >= min_pts:
+            v = refl[sel]
+            wb.append(0.5 * (edges[i] + edges[i + 1]))
+            pb.append(float(np.median(v)))
+            eb.append(float(np.std(v) / np.sqrt(k)))
+    return np.array(wb), np.array(pb), np.array(eb)
+
+def mlr_albedo(wave, cute, solar, phase=1.0, f_slit=1.0, sigma=None,
+               albedo_scale_A=80.0, spline_k=3, n_poly=12,
+               include_shift=True, include_lsf=True, include_mgii=True,
+               mgii_A=2800.0, mgii_fwhm_A=12.0, ridge=0.0, n_grid=300, band=None):
+    """Geometric albedo by multi-linear regression. Albedo basis = cubic B-splines
+    with knot spacing albedo_scale_A (the finest albedo structure representable);
+    solar lines stay in the nuisance terms. albedo_scale_A=None -> Legendre(n_poly).
+    Returns (wgrid, p_grid, p_err, coef, model_on_wave, info)."""
+    wave = np.asarray(wave, float); cute = np.asarray(cute, float)
+    solar = np.asarray(solar, float)
+    if band is None:
+        band = (float(np.nanmin(wave)), float(np.nanmax(wave)))
+    lo, hi = band
+    D = float(phase) * float(f_slit) * solar
+    m = ((wave >= lo) & (wave <= hi) & np.isfinite(cute) & np.isfinite(D) & (D > 0))
+    w_, y, Dm = wave[m], cute[m], D[m]
+
+    if albedo_scale_A is not None and albedo_scale_A > 0:
+        from scipy.interpolate import BSpline
+        nseg = max(int(round((hi - lo) / albedo_scale_A)), 1)
+        t_int = np.linspace(lo, hi, nseg + 1)[1:-1]
+        knots = np.r_[[lo] * (spline_k + 1), t_int, [hi] * (spline_k + 1)]
+        basis = lambda ww: BSpline.design_matrix(
+            np.clip(ww, lo, hi), knots, spline_k).toarray()
+    else:
+        basis = lambda ww: _Leg.legvander(
+            2.0 * (np.clip(ww, lo, hi) - lo) / (hi - lo) - 1.0, n_poly)
+    B = basis(w_)
+    nsci = B.shape[1]
+
+    cols = [B * Dm[:, None]]
+    if include_shift:
+        cols.append(np.gradient(Dm, w_)[:, None])
+    if include_lsf:
+        cols.append(np.gradient(np.gradient(Dm, w_), w_)[:, None])
+    if include_mgii:
+        sig = mgii_fwhm_A / 2.3548
+        cols.append((np.exp(-0.5 * ((w_ - mgii_A) / sig) ** 2) * Dm)[:, None])
+    X = np.hstack(cols)
+
+    if sigma is None:
+        s0 = 1.4826 * np.median(np.abs(y - np.median(y))) + 1e-30
+        wt = np.full_like(y, 1.0 / s0 ** 2)
+    else:
+        s = np.asarray(sigma, float)[m]
+        s = np.where(np.isfinite(s) & (s > 0), s, np.inf)
+        wt = 1.0 / s ** 2
+    sw = np.sqrt(wt)
+    Xw, yw = X * sw[:, None], y * sw
+
+    if ridge > 0:
+        A = Xw.T @ Xw + ridge * np.eye(X.shape[1])
+        coef = np.linalg.solve(A, Xw.T @ yw); XtXinv = np.linalg.inv(A)
+    else:
+        coef, *_ = np.linalg.lstsq(Xw, yw, rcond=None)
+        XtXinv = np.linalg.inv(Xw.T @ Xw)
+
+    resid = y - X @ coef
+    dof = max(len(y) - X.shape[1], 1)
+    chi2_red = float(np.sum(wt * resid ** 2) / dof)
+    cov = XtXinv * chi2_red
+
+    a = coef[:nsci]; Caa = cov[:nsci, :nsci]
+    wg = np.linspace(lo, hi, n_grid)
+    Bg = basis(wg)
+    pg = Bg @ a
+    perr = np.sqrt(np.clip(np.einsum('ij,jk,ik->i', Bg, Caa, Bg), 0, None))
+
+    model = np.full(wave.shape, np.nan); model[m] = X @ coef
+    info = dict(chi2_red=chi2_red, n_used=int(m.sum()), n_param=X.shape[1],
+                n_basis=nsci, p_on_wave=np.interp(wave, wg, pg))
+    return wg, pg, perr, coef, model, info
+
+def logsmooth_albedo(wave, cute, solar, phase=1.0, f_slit=1.0,
+                     R_alb=120.0, med_A=7.0, n_grid=300, band=None):
+    """Geometric albedo by LOG-SPACE constant-resolving-power smoothing. In ln-flux
+    the multiplicative solar residual is additive, so a constant-R Gaussian low-pass
+    separates the smooth albedo from the sharp solar lines; a median prefilter
+    (~med_A) rejects the solar-line spikes first. Returns (wgrid, p_grid, p_err, info)."""
+    wave = np.asarray(wave, float); cute = np.asarray(cute, float)
+    solar = np.asarray(solar, float)
+    if band is None:
+        band = (float(np.nanmin(wave)), float(np.nanmax(wave)))
+    lo, hi = band
+    D = float(phase) * float(f_slit) * solar
+    m = (wave >= lo) & (wave <= hi) & np.isfinite(cute) & (cute > 0) & np.isfinite(D) & (D > 0)
+    w_ = wave[m]; R = cute[m] / D[m]
+    o = np.argsort(w_); w_, R = w_[o], R[o]
+    lnw = np.log(w_); lnu = np.linspace(lnw[0], lnw[-1], len(w_)); dln = lnu[1] - lnu[0]
+    L = np.log(np.clip(np.interp(lnu, lnw, R), 1e-12, None))
+    med = max(int(round((med_A / np.exp(np.median(lnu))) / dln)), 3)
+    Lm = median_filter(L, med, mode='nearest')
+    sig = (1.0 / R_alb) / 2.3548 / dln
+    Llp = gaussian_filter1d(Lm, sig, mode='nearest')
+    hp = Lm - Llp
+    loc = np.sqrt(np.clip(gaussian_filter1d(hp ** 2, sig, mode='nearest'), 0, None))
+    neff = max(sig * np.sqrt(4 * np.pi), 1.0)
+    Lerr = loc / np.sqrt(neff)
+    wg = np.linspace(lo, hi, n_grid); lng = np.log(wg)
+    pg = np.exp(np.interp(lng, lnu, Llp))
+    perr = pg * np.interp(lng, lnu, Lerr)
+    return wg, pg, perr, dict(n_used=int(m.sum()), R_alb=R_alb)
+
+
+# ============================== class =================================
 class Albedo:
+
+    # ---- must mirror how subtraction.py made the CSVs ----
+    FLUX_IS_NORMALIZED = True      # == subtraction.NORMALIZE (flux pre-scaled to 1 AU)
+
+    # ---- analysis knobs (cute_mars2025 defaults) ----
+    XLIM          = (2500, 3300)   # CUTE NUV bandpass (Angstrom)
+    METHOD        = 'logsmooth'    # 'logsmooth' | 'mlr'
+    R_ALB         = 180.0          # logsmooth albedo resolving power
+    MED_A         = 7.0            # logsmooth median prefilter width (A)
+    ALBEDO_SCALE_A = 80.0          # mlr B-spline knot spacing (A)
+    MGII_A        = 2800.0
+    MATCH_RES     = True           # degrade CUTE + HSRS to a common R_WORK
+    R_CUTE        = 700.0
+    R_HSRS        = 28000.0
+    R_WORK        = 500.0
+    ALIGN         = True           # cross-correlate solar onto CUTE wavelengths
+    MAX_LAG_PIX   = 40
+    SOLAR_WAVE_UNIT = 'nm'         # solar-file wavelength unit (sun_rotation -> nm)
+    APPLY_PHASE   = True           # divide out the Lambert phase function
+    APPLY_SLIT    = True           # divide out slit-fill fraction (needs slit_offsets)
+    YMAX          = 0              # albedo plot y-limit (0 -> autoscale)
+
+    # grid columns per planet (matches the subtraction.py grid layout)
+    GRID_NCOLS = {'mars': 4, 'uranus': 2, 'jupiter': 2}
 
     def __init__(self, planet:str, output_dir:str, obs_dir:str,
                  csv_dir:str, sol_dir:str, save:bool = False,
-                 brightest=None, skip=None, earth_au=None, sun_au=None, phase_angle=None):
+                 brightest=None, skip=None, earth_au=None, sun_au=None,
+                 phase_angle=None, slit_offsets=None):
         self.save         = save
-        self.planet       = planet                  # selected planet
-        self.output_dir   = output_dir              # output directory for CSV and images
-        self.obs_dir      = obs_dir                 # observation directory
-        self.csv_dir      = csv_dir                 # computed flux csv directory
-        self.sol_dir      = sol_dir                 # Solar spectra from TSIS-HSRS directory
+        self.planet       = planet.lower()          # selected planet
+        self.output_dir   = str(output_dir)         # output directory for CSV and images
+        self.obs_dir      = str(obs_dir)            # observation directory
+        self.csv_dir      = str(csv_dir)            # subtraction.py flux CSV root
+        self.sol_dir      = str(sol_dir)            # sun_rotation.py solar spectra
 
         # ---- per-planet data passed in from main.py ----
         self.brightest   = brightest or {}
@@ -47,7 +296,268 @@ class Albedo:
         self.earth_au    = earth_au or {}
         self.sun_au      = sun_au or {}
         self.phase_angle = phase_angle or {}
-        self._bright_cache = {}
+        # optional {visit: (across_arcsec, along_arcsec)} for the slit-fill fraction;
+        # absent -> f_slit = 1 (disk assumed fully inside the slit)
+        self.slit_offsets = slit_offsets or {}
+
+    # --------------------------- file lookup ---------------------------
+    def _all_csvs(self, root):
+        return sorted(set(glob.glob(os.path.join(root, '*.csv')) +
+                          glob.glob(os.path.join(root, '**', '*.csv'), recursive=True)))
+
+    @staticmethod
+    def _visit_match(path, visit):
+        """True if `path` (dir or file) belongs to `visit`, case-insensitively, and
+        tolerant of 'Visit3' vs 'visit3' and frmid-only basenames."""
+        pl = path.lower()
+        vl = visit.lower()
+        if vl in pl:
+            return True
+        m = re.search(r'(\d+)', visit)
+        return bool(m and re.search(rf'visit[_\-]?{m.group(1)}\b', pl))
+
+    def _find_csv(self, visit):
+        """The brightest frame's flux CSV for `visit` (cols: wave, flux, ...).
+        subtraction.py writes <csv_dir>/<Visit>/frmid_<id>[_FIT-...].csv, so the
+        visit lives in the path and the frame id in the basename."""
+        cands = [p for p in self._all_csvs(self.csv_dir) if self._visit_match(p, visit)]
+        if not cands:
+            raise FileNotFoundError(
+                f"no flux CSV for {visit} under {self.csv_dir} "
+                f"(run subtraction.py first)")
+        fid = self.brightest.get(visit)
+        if fid is not None:
+            hit = [p for p in cands
+                   if re.search(rf'frmid[_\-]?0*{int(fid)}(?!\d)',
+                                os.path.basename(p).lower())]
+            if hit:
+                return hit[0]
+            print(f"  {visit}: brightest frmid {fid} not found among {len(cands)} "
+                  f"CSV(s); using {os.path.basename(cands[0])}")
+        return cands[0]
+
+    def _find_solar(self, visit):
+        """The sun_rotation.py solar spectrum for `visit` (one file per visit)."""
+        cands = [p for p in self._all_csvs(self.sol_dir)
+                 if self._visit_match(p, visit)
+                 and 'phasing_summary' not in os.path.basename(p).lower()]
+        if not cands:
+            raise FileNotFoundError(
+                f"no solar spectrum for {visit} under {self.sol_dir} "
+                f"(run utils/sun_rotation.py for {self.planet} first)")
+        # prefer a basename that actually says 'solar'
+        solar = [p for p in cands if 'solar' in os.path.basename(p).lower()]
+        return (solar or cands)[0]
+
+    def _f_slit(self, visit):
+        """Slit-fill fraction for this visit (1.0 unless slit offsets were given)."""
+        if not (self.APPLY_SLIT and visit in self.slit_offsets):
+            return 1.0
+        ea = self.earth_au.get(visit)
+        if ea is None:
+            return 1.0
+        across, along = self.slit_offsets[visit]
+        return slit_fill_fraction(self.planet, across, along, ea)
+
+    # ------------------------- reflectance/albedo -----------------------
+    def reflectance_curve(self, cute_csv, solar_file, earth_au,
+                          phase_angle=None, f_slit=None):
+        """
+        Returns (cw, refl, shift_A, fit_wave, fit_albedo, fit_err).
+        `refl` is the full F_CUTE/F_pred ratio on the CUTE grid (phase- and
+        slit-corrected to geometric albedo p); fit_* is the smooth albedo curve
+        with 1-sigma errors on an n_grid grid.
+
+        The solar prediction is built in the SAME distance frame as the CUTE flux:
+          FLUX_IS_NORMALIZED (subtraction normalized to 1 AU): use the 1-AU solar
+            column and dilute only by R_body^2 (Earth, Sun both at 1 AU).
+          else (raw observed flux): use the at-planet solar column and dilute by
+            (R_body / Delta)^2.
+        Either way the planet's distances cancel and `refl` is a true albedo.
+        """
+        R_body_au = R_BODY_AU[self.planet]
+
+        # --- CUTE flux CSV (1e-9 erg/s/cm^2/A) ---
+        d = np.genfromtxt(cute_csv, delimiter=',', names=True)
+        nmn = d.dtype.names
+        cw = np.asarray(d['wave'] if 'wave' in nmn else d[nmn[0]], float)
+        cf = np.asarray(d['flux'] if 'flux' in nmn else d[nmn[1]], float)
+
+        # --- solar spectrum (nm, at_planet, 1au, unc) ---
+        s = np.atleast_2d(np.genfromtxt(solar_file, delimiter=',', comments='#'))
+        sw = s[:, 0].astype(float)
+        has_1au = s.shape[1] > 2
+        if self.FLUX_IS_NORMALIZED:
+            solar_term = (s[:, 2] if has_1au else s[:, 1]).astype(float)   # at 1 AU
+            dilution   = R_body_au ** 2                                    # Delta = 1 AU
+        else:
+            solar_term = s[:, 1].astype(float)                            # at the planet
+            dilution   = (R_body_au / float(earth_au)) ** 2
+        if str(self.SOLAR_WAVE_UNIT).lower().startswith('nm'):
+            sw = sw * 10.0                                                 # nm -> Angstrom
+        o = np.argsort(sw); sw, solar_term = sw[o], solar_term[o]
+
+        # predicted reflected flux IF p*Phi = 1
+        solar_pred = solar_term * dilution * W_TO_CGS / CUTE_UNIT
+
+        # common resolution: degrade CUTE from R_CUTE and HSRS from R_HSRS to R_WORK
+        cute_m = (_degrade_to_R(cw, cf, self.R_CUTE, self.R_WORK)
+                  if self.MATCH_RES else smooth(cf, 15))
+        solar_r = _degrade_to_R(sw, solar_pred, self.R_HSRS, self.R_WORK)
+        solar_on_cw = np.interp(cw, sw, solar_r)
+
+        sh = 0.0
+        if self.ALIGN:
+            sh = _xcorr_shift(cw, cute_m, solar_on_cw, self.MAX_LAG_PIX)
+            solar_on_cw = np.interp(cw - sh, cw, solar_on_cw)
+
+        with np.errstate(divide='ignore', invalid='ignore'):
+            refl = cute_m / solar_on_cw
+        phase_f = (_lambert_phase(phase_angle)
+                   if (self.APPLY_PHASE and phase_angle is not None) else 1.0)
+        fsl = f_slit if (f_slit is not None and f_slit > 0) else 1.0
+        refl = refl / phase_f / fsl                          # -> geometric albedo p
+
+        if self.METHOD == 'logsmooth':
+            wfit, pfit, efit, _info = logsmooth_albedo(
+                cw, cute_m, solar_on_cw, phase=phase_f, f_slit=fsl, band=self.XLIM,
+                R_alb=self.R_ALB, med_A=self.MED_A)
+        else:
+            wfit, pfit, efit, _c, _mdl, _info = mlr_albedo(
+                cw, cute_m, solar_on_cw, phase=phase_f, f_slit=fsl, band=self.XLIM,
+                albedo_scale_A=self.ALBEDO_SCALE_A, mgii_A=self.MGII_A)
+        return cw, refl, sh, wfit, pfit, efit
+
+    def _curve_for(self, visit):
+        cc = self._find_csv(visit)
+        sf = self._find_solar(visit)
+        ea = self.earth_au.get(visit)
+        if ea is None and not self.FLUX_IS_NORMALIZED:
+            raise KeyError(f"no earth_au for {visit} (fill EARTH_AU in main.py)")
+        return self.reflectance_curve(
+            cc, sf, ea if ea is not None else 1.0,
+            phase_angle=self.phase_angle.get(visit),
+            f_slit=self._f_slit(visit))
+
+    # ------------------------------ plots -------------------------------
+    def _draw(self, ax, visit, cw, refl, sh, wfit, pfit, efit, color):
+        ax.plot(cw, refl, color=color, lw=0.8, alpha=0.30)               # raw ratio
+        ax.fill_between(wfit, np.clip(pfit - efit, 0, None), pfit + efit,
+                        color=color, alpha=0.20, lw=0)
+        ax.plot(wfit, pfit, color=color, lw=1.6)                         # fitted albedo
+        pa = self.phase_angle.get(visit)
+        ttl = visit if pa is None else f"{visit}  (a={pa:.1f} deg, shift {sh:+.1f} A)"
+        ax.set_title(ttl, fontsize=9)
+        ax.set_xlim(self.XLIM)
+        ax.xaxis.set_major_locator(ticker.MultipleLocator(100))
+        ax.grid(True, ls='--', lw=0.5, alpha=0.5)
+        if self.YMAX and self.YMAX > 0:
+            ax.set_ylim(0, self.YMAX)
+        else:
+            ax.set_ylim(bottom=0)
+
+    def plot_albedo(self, visit, cw, refl, sh, wfit, pfit, efit):
+        fig, ax = plt.subplots(figsize=(9, 5))
+        self._draw(ax, visit, cw, refl, sh, wfit, pfit, efit, color='#2a78d6')
+        ax.set_xlabel(r"Wavelength ($\AA$)")
+        ax.set_ylabel("Geometric albedo  $p$")
+        fig.suptitle(f"{self.planet.capitalize()} NUV geometric albedo - {visit}",
+                     fontsize=13)
+        fig.tight_layout()
+        if self.save:
+            os.makedirs(self.output_dir, exist_ok=True)
+            path = os.path.join(self.output_dir, f"{visit}_albedo.png")
+            fig.savefig(path, dpi=200, bbox_inches='tight')
+            print(f"Saved {path}")
+            plt.close(fig)
+        else:
+            plt.show()
+        return fig, ax
+
+    def plot_grid(self, results):
+        """results: {visit: (cw, refl, sh, wfit, pfit, efit)}."""
+        if not results:
+            return None
+        items = list(results.items())
+        n = len(items)
+        ncols = min(self.GRID_NCOLS.get(self.planet, 4), n)
+        nrows = int(np.ceil(n / ncols))
+        fig, axes = plt.subplots(nrows, ncols, figsize=(4 * ncols, 3 * nrows),
+                                 squeeze=False, sharex=True, constrained_layout=True)
+        axf = axes.ravel()
+        for ax in axf[n:]:
+            ax.axis('off')
+        cmap = plt.colormaps.get_cmap('tab10')
+        for i, (ax, (visit, cur)) in enumerate(zip(axf, items)):
+            self._draw(ax, visit, *cur, color=cmap(i % 10))
+        for i, ax in enumerate(axf[:n]):
+            if i + ncols >= n:
+                ax.set_xlabel(r"Wavelength ($\AA$)", fontsize=9)
+        for r in range(nrows):
+            axes[r, 0].set_ylabel("Geometric albedo", fontsize=9)
+        fig.suptitle(f"{self.planet.capitalize()} NUV geometric albedo "
+                     f"(brightest frames)", fontsize=15)
+        if self.save:
+            os.makedirs(self.output_dir, exist_ok=True)
+            path = os.path.join(self.output_dir, "albedo_grid.png")
+            fig.savefig(path, dpi=200, bbox_inches='tight')
+            print(f"Saved {path}")
+            plt.close(fig)
+        else:
+            plt.show()
+        return fig, axes
+
+    def save_csv(self, visit, sh, wfit, pfit, efit):
+        os.makedirs(self.output_dir, exist_ok=True)
+        path = os.path.join(self.output_dir, f"{visit}_albedo.csv")
+        pa = self.phase_angle.get(visit)
+        np.savetxt(
+            path, np.column_stack([wfit, pfit, efit]), delimiter=',',
+            header=(f"{self.planet} {visit} geometric albedo; method={self.METHOD}; "
+                    f"phase_angle={pa}; solar shift {sh:+.2f} A; "
+                    f"normalized_input={self.FLUX_IS_NORMALIZED}; "
+                    f"band {self.XLIM[0]}-{self.XLIM[1]} A\n"
+                    f"wavelength_A,geometric_albedo,albedo_err"),
+            comments='# ', fmt='%.6e')
+        print(f"Saved {path}")
+        return path
+
+    # ------------------------------ driver ------------------------------
+    def _visits(self):
+        """Visit labels to process: the brightest-frame keys, else any Visit tokens
+        discovered among the flux CSVs."""
+        if self.brightest:
+            return list(self.brightest.keys())
+        labels, seen = [], set()
+        for p in self._all_csvs(self.csv_dir):
+            m = re.search(r'([Vv]isit[_\-]?\d+)', p)
+            if m:
+                lbl = m.group(1)
+                if lbl.lower() not in seen:
+                    seen.add(lbl.lower()); labels.append(lbl)
+        return labels
 
     def run_spectra(self):
-        print("Not yet!")
+        visits = self._visits()
+        if not visits:
+            print(f"No visits to process for {self.planet} "
+                  f"(no brightest dict and no CSVs under {self.csv_dir}).")
+            return {}
+        print(f"{self.planet.capitalize()} albedo: {len(visits)} visit(s); "
+              f"normalized_input={self.FLUX_IS_NORMALIZED}")
+        results = {}
+        for visit in visits:
+            try:
+                cw, refl, sh, wfit, pfit, efit = self._curve_for(visit)
+            except (FileNotFoundError, KeyError) as e:
+                print(f"  {visit}: skipped ({e})")
+                continue
+            results[visit] = (cw, refl, sh, wfit, pfit, efit)
+            print(f"  {visit}: solar shift {sh:+.2f} A, "
+                  f"median p = {np.nanmedian(pfit):.4f}")
+            if self.save:
+                self.save_csv(visit, sh, wfit, pfit, efit)
+                self.plot_albedo(visit, cw, refl, sh, wfit, pfit, efit)
+        if results:
+            self.plot_grid(results)
+        return results

@@ -53,9 +53,9 @@ planet_colors = {
     'venus': 'green',
     'earth': 'mediumblue',
     'mars': 'firebrick',
-    'jupiter': 'red',
-    'saturn': 'brown',
-    'neptune': 'blue',
+    'jupiter': 'darkred',
+    'saturn': 'peru',
+    'neptune': 'darkblue',
     'uranus': 'teal',
     #'pluto': 'gray'
 }

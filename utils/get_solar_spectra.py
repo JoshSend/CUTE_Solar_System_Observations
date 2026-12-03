@@ -1,13 +1,19 @@
 """
 For each CUTE visit, determine the Earth date whose solar hemisphere matches the
-one illuminating Mars at the observation time, pull that day's MEASURED TSIS-1 SIM
-solar spectrum from LISIRD (LaTiS), re-level the high-res TSIS-1 HSRS reference to
-it, scale to Mars' heliocentric distance, trim to the CUTE NUV band, and save one
-file per visit to
-    CUTE_Solar_System_Observations\\Mars_analysis_2026\\Solar_spectra\\
+one illuminating the target planet at the observation time, pull that day's
+MEASURED TSIS-1 SIM solar spectrum from LISIRD (LaTiS), re-level the high-res
+TSIS-1 HSRS reference to it, scale to the planet's heliocentric distance, trim to
+the CUTE NUV band, and save one file per visit to
+    <root>\<Planet>_analysis_2026\Solar_spectra\
 as  <visit>_solar_spectrum.csv.
 
-DATE SELECTION (two methods, set DATE_METHOD):
+PLANET SELECTION:
+  Set PLANET = 'mars' | 'uranus' | 'jupiter'.
+  Mars has MAVEN watching the Sun from Mars, so it uses the MAVEN cross-correlation
+  date method. Uranus and Jupiter have no NUV solar monitor, so they use the
+  standard geometric (solar-rotation phasing) method.
+
+DATE SELECTION (two methods, chosen per planet in DATE_METHOD_BY_PLANET):
   'geometric' : sub-observer Carrington-longitude matching (rigid solar rotation).
   'maven'     : MAVEN EUVM measures the Sun AS SEEN FROM MARS (FISM-M, 0-190 nm).
                 Its Lyman-alpha (chromospheric, 121.6 nm) time series is cross-
@@ -15,17 +21,15 @@ DATE SELECTION (two methods, set DATE_METHOD):
                 the empirical phasing lag -> the Earth date to pull TSIS from. The
                 geometric estimate seeds the lag search; if MAVEN data are missing
                 for a visit it falls back to the geometric date for that visit.
-                Cross-correlation is scale/offset-insensitive, so it tolerates the
-                different absolute calibrations of the two Lyman-alpha products.
 
-Input:  a dict  {visit_label: UTC date/time}.
-
-Requires:  sunpy, astropy, scipy, numpy, requests[, cdflib for DATE_METHOD='maven']
+Requires:  sunpy, astropy, scipy, numpy, requests[, cdflib for the 'maven' method]
            (pip install sunpy astropy scipy numpy requests cdflib)
 
 Solar source:  TSIS-1 SIM Level-3 24-hour SSI + TSIS-1 HSRS via LISIRD LaTiS.
 Mars activity:  MAVEN EUVM Level-3 daily (FISM-M) via PDS-PPI (daily CDF files).
 Earth activity: LISIRD composite Lyman-alpha via LaTiS.
+
+@author: jose5987
 """
 
 import os
@@ -42,35 +46,57 @@ _trap = np.trapezoid if hasattr(np, 'trapezoid') else np.trapz   # NumPy-version
 
 # ============================== CONFIG ==============================
 
-# {visit label : observation UTC}. Edit / replace with your own dict.
+PLANET = "Uranus"          # mars | uranus | jupiter
+
+# {planet : {visit label : observation UTC}}. Edit / add visits here.
 OBSERVATIONS = {
-    'visit1': '2024-12-22T04:40:31',
-    'visit2': '2025-01-12T05:24:48',
-    'visit3': '2025-01-19T05:17:41',
-    'visit4': '2025-01-27T04:30:56',
-    'visit5': '2025-02-03T04:50:58',
-    'visit7': '2025-02-17T05:33:26',
-    'visit8': '2025-03-02T05:50:56',
-    'visit9': '2025-03-30T04:06:56',
+    'mars': {
+        'visit1': '2024-12-22T04:40:31',
+        'visit2': '2025-01-12T05:24:48',
+        'visit3': '2025-01-19T05:17:41',
+        'visit4': '2025-01-27T04:30:56',
+        'visit5': '2025-02-03T04:50:58',
+        'visit7': '2025-02-17T05:33:26',
+        'visit8': '2025-03-02T05:50:56',
+        'visit9': '2025-03-30T04:06:56',
+    },
+    'uranus': {
+        'Visit3_frmid_2143': '2024-09-27 12:46:00',
+        'Visit5_frmid_3149': '2024-10-21 05:48:36',
+    },
+    'jupiter': {
+        # fill in when available
+    },
+}
+
+# Mars has a spacecraft (MAVEN) measuring the Sun from Mars -> cross-correlation.
+# Uranus/Jupiter have no such NUV solar monitor -> solar-rotation phasing only.
+DATE_METHOD_BY_PLANET = {
+    'mars':    'maven',
+    'uranus':  'geometric',
+    'jupiter': 'geometric',
 }
 
 LATIS_BASE = 'https://lasp.colorado.edu/lisird/latis/dap/tsis_ssi_24hr.csv'
 BAND_NM    = (200.0, 335.0)       # CUTE NUV band to keep (nm)
-SCALE_TO_MARS = True              # scale 1-AU irradiance to Mars heliocentric dist
+SCALE_TO_PLANET = True            # scale 1-AU irradiance to the planet's heliocentric dist
 
 # fixed column order of the tsis_ssi_24hr CSV (parsed by index, not header text)
 C_TIME, C_WAVE, C_IRR1AU, C_UNC = 0, 1, 2, 6   # time, wavelength, irr_1au, instr_unc
 
-# output dir: ..\Mars_analysis_2026\Solar_spectra relative to THIS file
+# this file lives in ...\utils ; the Solar_spectra folders live in the
+# <Planet>_analysis_2026 folders one level up (the project root).
 _HERE = os.path.dirname(os.path.abspath(__file__))
-OUTPUT_DIR = os.path.abspath(
-    os.path.join(_HERE, '..', 'Mars_analysis_2026', 'Solar_spectra'))
+
+def output_dir_for(planet):
+    """<root>\<Planet>_analysis_2026\Solar_spectra, relative to utils\."""
+    return os.path.abspath(os.path.join(
+        _HERE, '..', f'{planet.capitalize()}_analysis_2026', 'Solar_spectra'))
 
 HSRS_BASE = 'https://lasp.colorado.edu/lisird/latis/dap/tsis1_hsrs.csv'
 R_SIM, R_HSRS = 300.0, 28000.0     # SIM resolution; HSRS native (NUV) ~ R28000
 
-# ---- MAVEN EUVM date selection -------------------------------------------------
-DATE_METHOD  = 'maven'            # 'maven' (EUVM cross-correlation) or 'geometric'
+# ---- MAVEN EUVM date selection (Mars only) -------------------------------------
 MAVEN_BASE   = 'https://pds-ppi.igpp.ucla.edu/data/maven-euv-modelled/data/daily'
 MAVEN_VER    = 'v18_r01'          # PDS version/revision token in the CDF filenames
 MAVEN_CACHE  = os.path.join(_HERE, '_maven_cache')   # downloaded daily CDFs cached here
@@ -78,7 +104,7 @@ LYA_BASE     = 'https://lasp.colorado.edu/lisird/latis/dap/composite_lyman_alpha
 LYA_NM       = 121.6              # Lyman-alpha bin to pull from FISM-M (0-190 nm)
 AU_KM        = 1.495978707e8
 XCORR_WIN    = 9.0                # +/- days of Mars pattern used for matching
-XCORR_SEARCH = 8.0               # +/- days searched around the geometric lag
+XCORR_SEARCH = 8.0                # +/- days searched around the geometric lag
 MAVEN_WORKERS = 6                 # parallel CDF downloads
 # JD of the composite Lyman-alpha epoch '1947-01-01T12:00' (fixed; avoids the
 # ERFA pre-1960 'dubious year' UTC warning, and daily data needs only day precision)
@@ -144,13 +170,14 @@ def sub_carr_lon(body, t):
         HeliographicCarrington(obstime=t, observer='self')).lon.to_value(u.deg) % 360
 
 
-def matched_earth_date(t_obs, span=18, step=0.5):
+def matched_earth_date(t_obs, planet, span=18, step=0.5):
     """
-    UTC when the sub-Earth Carrington longitude equals the sub-Mars longitude
-    at t_obs. Scans +-span days for the true zero crossing nearest t_obs
-    (robust to the +-180 deg wrap that breaks a bare brentq bracket).
+    UTC when the sub-Earth Carrington longitude equals the sub-<planet> longitude
+    at t_obs. Scans +-span days for the true zero crossing nearest t_obs (robust to
+    the +-180 deg wrap that breaks a bare brentq bracket). Works for any body -- it
+    is just solar-rotation phasing.
     """
-    target = sub_carr_lon('mars', t_obs)
+    target = sub_carr_lon(planet, t_obs)
 
     def resid(dd):
         return (sub_carr_lon('earth', t_obs + dd * u.day) - target + 180) % 360 - 180
@@ -170,9 +197,9 @@ def matched_earth_date(t_obs, span=18, step=0.5):
     return t_obs + dd * u.day, float(dd), target
 
 
-def mars_helio_dist_au(t):
-    """Mars heliocentric distance (AU) at time t."""
-    return get_body_heliographic_stonyhurst('mars', t).radius.to_value(u.AU)
+def helio_dist_au(planet, t):
+    """Heliocentric distance (AU) of `planet` at time t."""
+    return get_body_heliographic_stonyhurst(planet, t).radius.to_value(u.AU)
 
 
 # ------------------- MAVEN EUVM / Earth Lyman-alpha date selection ----------------
@@ -215,7 +242,7 @@ def fetch_maven_lya(t0, t1, cache_dir=MAVEN_CACHE, ver=MAVEN_VER,
             if not (os.path.exists(_local(dt)) and os.path.getsize(_local(dt)) > 1000)]
     if todo:
         sess = requests.Session()
-        sess.headers.update({'User-Agent': 'CUTE-Mars-pipeline/1.0 (research)'})
+        sess.headers.update({'User-Agent': 'CUTE-pipeline/1.0 (research)'})
         print(f"  downloading {len(todo)} MAVEN daily CDFs "
               f"({len(days) - len(todo)} cached) with {workers} workers...")
 
@@ -309,10 +336,8 @@ def fetch_solar_day(t_match, band_nm, widen=3, timeout=120, min_pts=50):
     CUTE band. Returns (wavelength_nm, irradiance_1au, uncertainty, used_time).
 
     Widens the window (0, +-widen, +-3*widen, +-6*widen days) until it finds a day
-    that actually has a full spectrum -- not just any rows. A narrow window can come
-    back all-flagged/NaN (a missing SIM day); the old code broke on that and raised,
-    so a matched date landing on a flagged day failed instead of using the nearby
-    good day. `min_pts` = minimum valid points for a day to count as a real spectrum.
+    that actually has a full spectrum -- not just any rows. `min_pts` = minimum valid
+    points for a day to count as a real spectrum.
     """
     jd_target = t_match.jd
     for w in (0, widen, widen * 3, widen * 6):
@@ -348,8 +373,14 @@ def fetch_solar_day(t_match, band_nm, widen=3, timeout=120, min_pts=50):
                        f"{t_match.iso} (product coverage/latency?)")
 
 # ------------------------------- driver ------------------------------
-def run(observations=OBSERVATIONS, output_dir=OUTPUT_DIR, band_nm=BAND_NM,
-        scale_to_mars=SCALE_TO_MARS, date_method=DATE_METHOD):
+def run(planet=PLANET, band_nm=BAND_NM, scale_to_planet=SCALE_TO_PLANET):
+    planet = planet.lower()
+    observations = OBSERVATIONS.get(planet, {})
+    if not observations:
+        raise RuntimeError(f"no observations for {planet}; add them to OBSERVATIONS['{planet}']")
+    date_method = DATE_METHOD_BY_PLANET.get(planet, 'geometric')
+    output_dir  = output_dir_for(planet)
+    name = planet.capitalize()
     os.makedirs(output_dir, exist_ok=True)
 
     # High-res HSRS is static -- pull it once and reuse for every visit.
@@ -358,15 +389,15 @@ def run(observations=OBSERVATIONS, output_dir=OUTPUT_DIR, band_nm=BAND_NM,
     print(f"  HSRS: {hw.size} points, {hw[0]:.3f}-{hw[-1]:.3f} nm "
           f"(~{np.median(np.diff(hw))*1000:.2f} pm sampling)")
 
-    # --- pass 1: geometric phasing for every visit (always; it anchors the search)
+    # --- pass 1: geometric phasing for every visit (always; anchors the search) ---
     vis = {}
     for label, obs in observations.items():
         t_obs = obs if isinstance(obs, Time) else Time(obs)
-        t_geom, dd_geom, _ = matched_earth_date(t_obs)
+        t_geom, dd_geom, _ = matched_earth_date(t_obs, planet)
         vis[label] = dict(t_obs=t_obs, t_geom=t_geom, dd_geom=dd_geom,
                           dd=dd_geom, t_match=t_geom, xcorr=np.nan, npts=0)
 
-    # --- pass 2 (optional): refine the matched date with MAVEN EUVM activity -----
+    # --- pass 2 (optional): refine the matched date with MAVEN EUVM (Mars only) ---
     if date_method == 'maven':
         try:
             t_obs_all = [v['t_obs'] for v in vis.values()]
@@ -388,8 +419,8 @@ def run(observations=OBSERVATIONS, output_dir=OUTPUT_DIR, band_nm=BAND_NM,
             date_method = 'geometric'
 
     summary = []
-    print(f"\n{'visit':>8} {'obs UTC':>20} {'-> TSIS date':>13} {'dd':>7} "
-          f"{'dd_geom':>8} {'xcorr':>6} {'r/AU':>7} {'Fsun@Mars':>11}")
+    print(f"\n{'visit':>12} {'obs UTC':>20} {'-> TSIS date':>13} {'dd':>7} "
+          f"{'dd_geom':>8} {'xcorr':>6} {'r/AU':>8} {f'Fsun@{name}':>11}")
     for label, v in vis.items():
         t_obs, t_match, dd = v['t_obs'], v['t_match'], v['dd']
 
@@ -399,36 +430,36 @@ def run(observations=OBSERVATIONS, output_dir=OUTPUT_DIR, band_nm=BAND_NM,
         # HSRS high-res shape, re-levelled to the day's SIM level (Mg II etc.)
         solar_1au = relevel_hsrs(hw, hirr, wl, irr1au)
 
-        if scale_to_mars:
-            r = mars_helio_dist_au(t_obs)
-            solar_mars = solar_1au / r ** 2            # 1 AU -> at Mars
+        if scale_to_planet:
+            r = helio_dist_au(planet, t_obs)
+            solar_planet = solar_1au / r ** 2          # 1 AU -> at the planet
         else:
-            r, solar_mars = np.nan, solar_1au.copy()
+            r, solar_planet = np.nan, solar_1au.copy()
 
-        flux_mars = float(_trap(solar_mars, hw))       # incident at Mars
-        flux_1au  = float(_trap(solar_1au,  hw))       # at 1 AU (reference)
+        flux_planet = float(_trap(solar_planet, hw))   # incident at the planet
+        flux_1au    = float(_trap(solar_1au,  hw))     # at 1 AU (reference)
 
         path = os.path.join(output_dir, f"{label}_solar_spectrum.csv")
         np.savetxt(
-            path, np.column_stack([hw, solar_mars, solar_1au, hunc]), delimiter=',',
-            header=(f"solar spectrum for {label}; obs {t_obs.iso} UTC; "
+            path, np.column_stack([hw, solar_planet, solar_1au, hunc]), delimiter=',',
+            header=(f"solar spectrum for {name} {label}; obs {t_obs.iso} UTC; "
                     f"matched TSIS date {used.iso[:10]} (dd {dd:+.2f} d, "
                     f"method={date_method}, dd_geom {v['dd_geom']:+.2f} d, "
                     f"xcorr {v['xcorr']:.3f}); "
-                    f"Mars r={r:.4f} AU; band {band_nm[0]}-{band_nm[1]} nm; "
-                    f"integrated F_sun@Mars={flux_mars:.4f} W/m^2, "
+                    f"{name} r={r:.4f} AU; band {band_nm[0]}-{band_nm[1]} nm; "
+                    f"integrated F_sun@{name}={flux_planet:.4f} W/m^2, "
                     f"F_sun@1AU={flux_1au:.4f} W/m^2; "
                     f"source: TSIS-1 HSRS (high-res) re-levelled to TSIS-1 SIM 24hr "
                     f"({used.iso[:10]})\n"
-                    f"wavelength_nm,irradiance_at_mars_W_m2_nm,"
+                    f"wavelength_nm,irradiance_at_{planet}_W_m2_nm,"
                     f"irradiance_1au_W_m2_nm,hsrs_uncertainty_W_m2_nm"),
             comments='# ', fmt='%.6e')
 
         summary.append((label, t_obs.iso, used.iso[:10], dd, v['dd_geom'],
-                        v['xcorr'], r, flux_mars, flux_1au))
-        print(f"{label:>8} {t_obs.iso[:19]:>20} {used.iso[:10]:>13} "
+                        v['xcorr'], r, flux_planet, flux_1au))
+        print(f"{label:>12} {t_obs.iso[:19]:>20} {used.iso[:10]:>13} "
               f"{dd:>7.2f} {v['dd_geom']:>8.2f} {v['xcorr']:>6.3f} "
-              f"{r:>7.4f} {flux_mars:>11.4f}")
+              f"{r:>8.4f} {flux_planet:>11.4f}")
 
     print(f"\n(date method: {date_method}; dd = matched-date shift from obs, "
           f"dd_geom = geometric-only shift, xcorr = MAVEN match quality)")
@@ -436,7 +467,7 @@ def run(observations=OBSERVATIONS, output_dir=OUTPUT_DIR, band_nm=BAND_NM,
     log = os.path.join(output_dir, "phasing_summary.csv")
     with open(log, 'w') as f:
         f.write("visit,obs_utc,tsis_date,dd_days,dd_geom_days,xcorr,"
-                "mars_r_au,Fsun_at_mars_W_m2,Fsun_1au_W_m2\n")
+                f"{planet}_r_au,Fsun_at_{planet}_W_m2,Fsun_1au_W_m2\n")
         for row in summary:
             f.write("{},{},{},{:.3f},{:.3f},{:.3f},{:.4f},{:.5f},{:.5f}\n".format(*row))
     print(f"\nWrote {len(summary)} spectra + phasing_summary.csv -> {output_dir}")
