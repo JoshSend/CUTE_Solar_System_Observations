@@ -12,13 +12,13 @@ dolon email about dust
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 For 12/3/2026
 To-Do:
-    Print AGU poster
+    Print AGU poster (about to do)
     Provide update and summary of work
-        done this semester on CUTE
+        done this semester on CUTE (done!)
     
     Implement Albedo calculations to
-        Uranus and Jupiter workflows
+        Uranus and Jupiter workflows (done! no diag plots)
         (diagnostic plots?)
     
-    Interview w/ Meghan
-    LASP Student Research Interview
+    Interview w/ Meghan (done!)
+    LASP Student Research Interview (done!)

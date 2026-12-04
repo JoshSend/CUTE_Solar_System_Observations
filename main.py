@@ -12,7 +12,7 @@ from utils.subtraction import Subtraction
 
 # Notes:
 #   For "albedo" mode to work, the spectra data must have MEAN = False and NORMALIZE = True
-Planet:str = "Mars"         # Mars | Jupiter | Uranus
+Planet:str = "Uranus"         # Mars | Jupiter | Uranus
 MODE:str   = "albedo"     # subtract | albedo; computes subtraction or albedo
 SAVE:bool  = True          # True: writes to output; False: Show on screen
 
