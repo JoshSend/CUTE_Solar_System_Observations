@@ -9,11 +9,12 @@ from pathlib import Path
 utils_dir = Path(__file__).parent / 'utils'    # directory for main utilities folder
 from utils.albedo import Albedo
 from utils.subtraction import Subtraction
+from utils.diagnostic import Diagnostic
 
 # Notes:
 #   For "albedo" mode to work, the spectra data must have MEAN = False and NORMALIZE = True
 Planet:str = "Uranus"         # Mars | Jupiter | Uranus
-MODE:str   = "albedo"     # subtract | albedo; computes subtraction or albedo
+MODE:str   = "albedo"     # subtract | albedo | diagnostic
 SAVE:bool  = True          # True: writes to output; False: Show on screen
 
 # ===================================================================================
@@ -113,6 +114,22 @@ def main():
             phase_angle  = PHASE_ANGLE.get(p, {}),
         )
         alb.run_spectra()
+
+    elif MODE.lower() == 'diagnostic':
+        diag = Diagnostic(
+            planet       = p,
+            obs_dir      = base_dir / 'CUTE_observations',
+            output_dir   = base_dir / 'outputs' / 'Albedo',
+            csv_dir      = base_dir / 'outputs'/ 'Spectra',
+            sol_dir      = base_dir / 'Solar_spectra',
+            save         = SAVE,
+            brightest    = BRIGHTEST.get(p, {}),
+            skip         = SKIP_FRMID.get(p, set()),
+            earth_au     = EARTH_AU.get(p, {}),
+            sun_au       = SUN_AU.get(p, {}),
+            phase_angle  = PHASE_ANGLE.get(p, {}),
+        )
+        diag.run_diagnostic()
 
     else:
         print("that's not finished yet.")
