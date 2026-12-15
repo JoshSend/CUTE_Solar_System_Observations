@@ -1,4 +1,4 @@
-# mars Visit1 geometric albedo; method=logsmooth; phase_angle=20.05; solar shift +8.88 A; normalized_input=True; band 2500-3300 A
+# mars Visit1 albedo; method=logsmooth; phase_angle=20.05; solar shift +8.88 A; normalized_input=True; band 2500-3300 A
 # wavelength_A,geometric_albedo,albedo_err
 2.500000e+03,4.014079e-02,6.701235e-04
 2.502676e+03,3.906794e-02,6.623671e-04

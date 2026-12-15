@@ -52,7 +52,7 @@ from cute_mars2025 import CuteReference, CuteObservation, load_observation, _get
 #                  DEPRECATED
 #                :
 
-MODE = 'cutevsolar'
+MODE = 'frame_flux'
 
 # save figures/GIFs to the output folder
 SAVE = False

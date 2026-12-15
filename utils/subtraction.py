@@ -488,6 +488,12 @@ class Subtraction:
 
     def run_spectra(self):
         """For every frame of every visit: 1-D spectrum PNG, trace-region PNG, CSV.
+        Two CSVs are written per frame when FIT is on:
+            frmid_<id>.csv              pre-fit  (extracted + distance normalization,
+                                        NOT scaled to the brightest frame)
+            frmid_<id>_FIT-<method>.csv fitted   (pre-fit, then scaled to brightest)
+        so diagnostic.py can read both. With FIT off there is no fit, so only the
+        bare frmid_<id>.csv is written (it already holds the un-fitted data).
         When SAVE, also write the per-visit grid animation at the end."""
         from tqdm import tqdm
         visits = self._visits()
@@ -502,9 +508,23 @@ class Subtraction:
                 R = self.extract(p)
                 stem  = self._stem(p)                  # plain stem -> plot title
                 fstem = stem + self._fit_tag()         # tagged stem -> filenames
+                nf = self._norm_factor(visit)
+
+                # --- pre-fit CSV: extracted (+ distance normalization), NO fit ---
+                # written to the bare frmid_<id>.csv for the pre-fit diagnostics.
+                # Skipped when FIT is off, since the tagged CSV below (fstem == stem)
+                # then already IS the un-fitted data -- no duplicate file.
+                if self.FIT:
+                    pre_spec = R['spec']
+                    if nf != 1.0:
+                        pre_spec = Spectrum(spectral_axis=pre_spec.spectral_axis,
+                                            flux=pre_spec.flux * nf)
+                    R_pre = dict(R); R_pre['spec'] = pre_spec
+                    self.save_csv(R_pre, os.path.join(vdir, f"{stem}.csv"))
+
+                # --- fitted (+ normalized) spectrum: PNGs + tagged CSV ---
                 if bflux is not None:
                     R['spec'] = self._apply_fit(R['spec'], bflux)
-                nf = self._norm_factor(visit)
                 if nf != 1.0:
                     R['spec'] = Spectrum(spectral_axis=R['spec'].spectral_axis,
                                          flux=R['spec'].flux * nf)

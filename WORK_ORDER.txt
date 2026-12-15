@@ -10,15 +10,15 @@ put the old region detection back (rip gaussian)
 dolon email about dust
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-For 12/3/2026
-To-Do:
-    Print AGU poster (about to do)
-    Provide update and summary of work
-        done this semester on CUTE (done!)
-    
-    Implement Albedo calculations to
-        Uranus and Jupiter workflows (done! no diag plots)
-        (diagnostic plots?)
-    
-    Interview w/ Meghan (done!)
-    LASP Student Research Interview (done!)
+Notes:
+    Uranus in the blue side of NUV is mega dark (methane absorption, cite paper)
+    and CUTE barely observed it.
+
+What I did:
+    - Diagnostic plots are working for all planets
+    - planet in slit plots are (soon to be) working for all planets
+
+The plan:
+    - take old uranus observations in NUV and compare them to CUTE's observations
+    (looking for similarities and differences. chemical tracers, etc)
+    - planetary day glow?

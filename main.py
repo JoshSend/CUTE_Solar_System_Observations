@@ -1,7 +1,15 @@
 """
-Driver for subtraction and albedo logic that can be applied to all visits for all planets.
+Driver for CUTE related analysis of the Solar System Campaign.
+Bandpass: Near-Ultraviolet (2500-3300 Angstroms)
+Targets: Mars, Uranus, Jupiter, Venus
 
-@author: jose5987
+In this driver, there is:
+Subtraction and Albedo logic, Solar System mapping, 
+CUTE Tracking outputs, and statistical diagnostic plots.
+
+Relevant logic is present in the utils file.
+
+@author: joshua.sendgikoski@lasp.colorado.edu
 """
 
 from pathlib import Path
@@ -10,12 +18,14 @@ utils_dir = Path(__file__).parent / 'utils'    # directory for main utilities fo
 from utils.albedo import Albedo
 from utils.subtraction import Subtraction
 from utils.diagnostic import Diagnostic
+from utils.plot_solar_system import Solar_System
+from utils.planet_in_slit import Tracking
 
 # Notes:
 #   For "albedo" mode to work, the spectra data must have MEAN = False and NORMALIZE = True
-Planet:str = "Uranus"         # Mars | Jupiter | Uranus
-MODE:str   = "albedo"     # subtract | albedo | diagnostic
-SAVE:bool  = True          # True: writes to output; False: Show on screen
+Planet:str = "uranus"         # Mars | Jupiter | Uranus
+MODE:str   = "albedo" # subtract | albedo | solar_system | tracking | diagnostic
+SAVE:bool  = True           # True: writes to output; False: Show on screen
 
 # ===================================================================================
 
@@ -24,7 +34,7 @@ def main():
     # ---- frames to exclude ----
     SKIP_FRMID = {
         'mars':    {4929},     # Mars not in frame
-        'uranus':  set(),
+        'uranus':  {3152},     # Uranus not in frame
         'jupiter': set(),
     }
     # ---- brightest frames ----
@@ -119,7 +129,7 @@ def main():
         diag = Diagnostic(
             planet       = p,
             obs_dir      = base_dir / 'CUTE_observations',
-            output_dir   = base_dir / 'outputs' / 'Albedo',
+            output_dir   = base_dir / 'outputs' / 'Diagnostic',
             csv_dir      = base_dir / 'outputs'/ 'Spectra',
             sol_dir      = base_dir / 'Solar_spectra',
             save         = SAVE,
@@ -130,6 +140,32 @@ def main():
             phase_angle  = PHASE_ANGLE.get(p, {}),
         )
         diag.run_diagnostic()
+
+    elif MODE.lower() == 'tracking':
+        track = Tracking(
+            planet       = p,
+            obs_dir      = base_dir / 'CUTE_observations',
+            output_dir   = base_dir / 'outputs' / 'Planet_Tracking',
+            csv_dir      = base_dir / 'outputs'/ 'Spectra',
+            sol_dir      = base_dir / 'Solar_spectra',
+            save         = SAVE,
+            brightest    = BRIGHTEST.get(p, {}),
+            skip         = SKIP_FRMID.get(p, set()),
+            earth_au     = EARTH_AU.get(p, {}),
+            sun_au       = SUN_AU.get(p, {}),
+            phase_angle  = PHASE_ANGLE.get(p, {}),
+        )
+        track.run()
+
+    elif MODE.lower() == 'solar_system':
+        solsystem = Solar_System(
+            planet       = p,
+            obs_dir      = base_dir / 'CUTE_observations',
+            output_dir   = base_dir / 'outputs' / 'Solar_System',
+            csv_dir      = base_dir / 'outputs'/ 'Spectra',
+            save         = SAVE,
+        )
+        solsystem.map_solar_system()
 
     else:
         print("that's not finished yet.")

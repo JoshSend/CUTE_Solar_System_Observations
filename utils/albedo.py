@@ -1,5 +1,5 @@
 """
-Albedo (geometric reflectance / I-over-F) logic for main.py, applicable to ALL
+Albedo (reflectance / I-over-F) logic for main.py, applicable to ALL
 planets in the CUTE solar-system observation campaign.
 
 It reads what the rest of the pipeline already wrote to disk -- it does NOT
@@ -16,7 +16,7 @@ re-extract from FITS:
 For each visit it forms the reflected-light ratio
     p*Phi(a) = F_CUTE / F_solar_predicted,
 divides out the Lambert phase function (and, if slit offsets are supplied, the
-slit-filling fraction) to recover the geometric albedo p, fits a smooth albedo
+slit-filling fraction) to recover the albedo p, fits a smooth albedo
 curve, and writes a fitted-albedo CSV + PNG per visit plus a grid PNG.
 
 IMPORTANT -- two settings must mirror how subtraction.py produced the CSVs:
@@ -37,6 +37,7 @@ import glob
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
+from matplotlib.animation import FuncAnimation, PillowWriter
 from numpy.polynomial import legendre as _Leg
 from scipy.ndimage import maximum_filter1d, gaussian_filter1d, median_filter
 
@@ -152,7 +153,7 @@ def mlr_albedo(wave, cute, solar, phase=1.0, f_slit=1.0, sigma=None,
                albedo_scale_A=80.0, spline_k=3, n_poly=12,
                include_shift=True, include_lsf=True, include_mgii=True,
                mgii_A=2800.0, mgii_fwhm_A=12.0, ridge=0.0, n_grid=300, band=None):
-    """Geometric albedo by multi-linear regression. Albedo basis = cubic B-splines
+    """Albedo by multi-linear regression. Albedo basis = cubic B-splines
     with knot spacing albedo_scale_A (the finest albedo structure representable);
     solar lines stay in the nuisance terms. albedo_scale_A=None -> Legendre(n_poly).
     Returns (wgrid, p_grid, p_err, coef, model_on_wave, info)."""
@@ -223,7 +224,7 @@ def mlr_albedo(wave, cute, solar, phase=1.0, f_slit=1.0, sigma=None,
 
 def logsmooth_albedo(wave, cute, solar, phase=1.0, f_slit=1.0,
                      R_alb=120.0, med_A=7.0, n_grid=300, band=None):
-    """Geometric albedo by LOG-SPACE constant-resolving-power smoothing. In ln-flux
+    """Albedo by LOG-SPACE constant-resolving-power smoothing. In ln-flux
     the multiplicative solar residual is additive, so a constant-R Gaussian low-pass
     separates the smooth albedo from the sharp solar lines; a median prefilter
     (~med_A) rejects the solar-line spikes first. Returns (wgrid, p_grid, p_err, info)."""
@@ -265,10 +266,9 @@ class Albedo:
     MED_A         = 7.0            # logsmooth median prefilter width (A)
     ALBEDO_SCALE_A = 80.0          # mlr B-spline knot spacing (A)
     MGII_A        = 2800.0
-    MATCH_RES     = True           # degrade CUTE + HSRS to a common R_WORK
-    R_CUTE        = 700.0
-    R_HSRS        = 28000.0
-    R_WORK        = 500.0
+    MATCH_RES     = True           # degrade the TSIS-HSRS solar down to CUTE's R (CUTE untouched)
+    R_CUTE        = 700.0          # CUTE resolving power -- the TARGET; CUTE flux is NOT degraded
+    R_HSRS        = 2700.0         # TSIS-HSRS solar resolving power (degraded down to R_CUTE)
     ALIGN         = True           # cross-correlate solar onto CUTE wavelengths
     MAX_LAG_PIX   = 40
     SOLAR_WAVE_UNIT = 'nm'         # solar-file wavelength unit (sun_rotation -> nm)
@@ -325,6 +325,10 @@ class Albedo:
             raise FileNotFoundError(
                 f"no flux CSV for {visit} under {self.csv_dir} "
                 f"(run subtraction.py first)")
+        # prefer the FITTED CSVs when subtraction wrote both pre-fit and fitted,
+        # so every albedo product (brightest PNG/CSV, grid, GIF) uses the same flux.
+        fit = [p for p in cands if 'fit' in os.path.basename(p).lower()]
+        cands = fit or cands
         fid = self.brightest.get(visit)
         if fid is not None:
             hit = [p for p in cands
@@ -365,7 +369,7 @@ class Albedo:
         """
         Returns (cw, refl, shift_A, fit_wave, fit_albedo, fit_err).
         `refl` is the full F_CUTE/F_pred ratio on the CUTE grid (phase- and
-        slit-corrected to geometric albedo p); fit_* is the smooth albedo curve
+        slit-corrected to albedo p); fit_* is the smooth albedo curve
         with 1-sigma errors on an n_grid grid.
 
         The solar prediction is built in the SAME distance frame as the CUTE flux:
@@ -400,10 +404,12 @@ class Albedo:
         # predicted reflected flux IF p*Phi = 1
         solar_pred = solar_term * dilution * W_TO_CGS / CUTE_UNIT
 
-        # common resolution: degrade CUTE from R_CUTE and HSRS from R_HSRS to R_WORK
-        cute_m = (_degrade_to_R(cw, cf, self.R_CUTE, self.R_WORK)
-                  if self.MATCH_RES else smooth(cf, 15))
-        solar_r = _degrade_to_R(sw, solar_pred, self.R_HSRS, self.R_WORK)
+        # CUTE flux is used at its NATIVE resolution -- never degraded. Only the
+        # higher-resolution TSIS-HSRS solar is brought down to CUTE's resolving
+        # power (R_HSRS -> R_CUTE) so the solar lines cancel cleanly in the ratio.
+        cute_m = cf
+        solar_r = (_degrade_to_R(sw, solar_pred, self.R_HSRS, self.R_CUTE)
+                   if self.MATCH_RES else solar_pred)
         solar_on_cw = np.interp(cw, sw, solar_r)
 
         sh = 0.0
@@ -416,7 +422,7 @@ class Albedo:
         phase_f = (_lambert_phase(phase_angle)
                    if (self.APPLY_PHASE and phase_angle is not None) else 1.0)
         fsl = f_slit if (f_slit is not None and f_slit > 0) else 1.0
-        refl = refl / phase_f / fsl                          # -> geometric albedo p
+        refl = refl / phase_f / fsl                          # -> albedo p
 
         if self.METHOD == 'logsmooth':
             wfit, pfit, efit, _info = logsmooth_albedo(
@@ -460,8 +466,8 @@ class Albedo:
         fig, ax = plt.subplots(figsize=(9, 5))
         self._draw(ax, visit, cw, refl, sh, wfit, pfit, efit, color='#2a78d6')
         ax.set_xlabel(r"Wavelength ($\AA$)")
-        ax.set_ylabel("Geometric albedo  $p$")
-        fig.suptitle(f"{self.planet.capitalize()} NUV geometric albedo - {visit}",
+        ax.set_ylabel("Albedo  $p$")
+        fig.suptitle(f"{self.planet.capitalize()} NUV albedo - {visit}",
                      fontsize=13)
         fig.tight_layout()
         if self.save:
@@ -494,8 +500,8 @@ class Albedo:
             if i + ncols >= n:
                 ax.set_xlabel(r"Wavelength ($\AA$)", fontsize=9)
         for r in range(nrows):
-            axes[r, 0].set_ylabel("Geometric albedo", fontsize=9)
-        fig.suptitle(f"{self.planet.capitalize()} NUV geometric albedo "
+            axes[r, 0].set_ylabel("Albedo", fontsize=9)
+        fig.suptitle(f"{self.planet.capitalize()} NUV albedo "
                      f"(brightest frames)", fontsize=15)
         if self.save:
             os.makedirs(self.output_dir, exist_ok=True)
@@ -513,14 +519,109 @@ class Albedo:
         pa = self.phase_angle.get(visit)
         np.savetxt(
             path, np.column_stack([wfit, pfit, efit]), delimiter=',',
-            header=(f"{self.planet} {visit} geometric albedo; method={self.METHOD}; "
+            header=(f"{self.planet} {visit} albedo; method={self.METHOD}; "
                     f"phase_angle={pa}; solar shift {sh:+.2f} A; "
                     f"normalized_input={self.FLUX_IS_NORMALIZED}; "
                     f"band {self.XLIM[0]}-{self.XLIM[1]} A\n"
-                    f"wavelength_A,geometric_albedo,albedo_err"),
+                    f"wavelength_A,albedo,albedo_err"),
             comments='# ', fmt='%.6e')
         print(f"Saved {path}")
         return path
+
+    # ----------------------- frame-by-frame albedo GIF -----------------------
+    def _visit_frame_csvs(self, visit):
+        """Every per-frame flux CSV for a visit (FITTED preferred, like the flux the
+        brightest-frame albedo uses), skip-frames removed, sorted by frmid."""
+        def fid_of(p):
+            m = re.search(r'frmid[_-]?(\d+)', os.path.basename(p))
+            return int(m.group(1)) if m else -1
+        cands = [p for p in self._all_csvs(self.csv_dir) if self._visit_match(p, visit)]
+        fit = [p for p in cands if 'fit' in os.path.basename(p).lower()]
+        chosen = fit or cands
+        skip = {int(s) for s in self.skip}
+        chosen = [p for p in chosen if fid_of(p) not in skip]
+        return sorted(chosen, key=fid_of)
+
+    def _frame_albedo_curves(self):
+        """{visit: [(frmid, albedo_fit), ...]} + the shared wavelength grid: one fitted
+        albedo per frame (each frame's flux CSV / the visit's solar spectrum)."""
+        curves = {}; wgrid = None
+        for visit in self._visits():
+            try:
+                sf = self._find_solar(visit)
+            except FileNotFoundError as e:
+                print(f"  {visit}: no solar spectrum, left out of the albedo GIF ({e})")
+                continue
+            ea = self.earth_au.get(visit); ea = ea if ea is not None else 1.0
+            pa = self.phase_angle.get(visit); fsl = self._f_slit(visit)
+            frames = []
+            for p in self._visit_frame_csvs(visit):
+                m = re.search(r'frmid[_-]?(\d+)', os.path.basename(p))
+                fid = m.group(1) if m else os.path.basename(p)
+                try:
+                    _cw, _refl, _sh, wfit, pfit, _efit = self.reflectance_curve(
+                        p, sf, ea, phase_angle=pa, f_slit=fsl)
+                except Exception as e:
+                    print(f"    {visit} frmid {fid}: albedo failed ({e})"); continue
+                frames.append((fid, pfit)); wgrid = wfit
+            if frames:
+                curves[visit] = frames
+        return wgrid, curves
+
+    def _grid_gif(self, wgrid, curves, fps=2):
+        """Animated grid, one panel per visit, stepping through each frame's albedo --
+        the albedo counterpart of subtraction.py's flux grid GIF. Mars -> 4-wide;
+        Uranus -> 2 side by side; Jupiter skipped. Shared y-range across panels."""
+        if self.planet == 'jupiter':
+            return
+        visits = [v for v in self._visits() if curves.get(v)]
+        if not visits:
+            return
+        ncols = min(self.GRID_NCOLS.get(self.planet, 4), len(visits))
+        n_panels = len(visits)
+        nrows = int(np.ceil(n_panels / ncols))
+        n_anim = max(len(curves[v]) for v in visits)
+        cmap = plt.colormaps.get_cmap('tab10')
+        colors = {v: cmap(i % 10) for i, v in enumerate(visits)}
+        if self.YMAX and self.YMAX > 0:
+            ylim = (0.0, self.YMAX)
+        else:
+            ymax = max(np.nanmax(pf) for v in visits for _, pf in curves[v])
+            ylim = (0.0, 1.15 * ymax)
+        fig, axes = plt.subplots(nrows, ncols, figsize=(4 * ncols, 3 * nrows),
+                                 squeeze=False, constrained_layout=True)
+        axf = axes.ravel()
+        for ax in axf[n_panels:]:
+            ax.axis('off')
+        fig.suptitle(f"{self.planet.capitalize()} NUV albedo (frame-by-frame)", fontsize=16)
+
+        def draw(i):
+            for ax, v in zip(axf, visits):
+                ax.clear()
+                frames = curves[v]
+                fid, pf = frames[min(i, len(frames) - 1)]    # hold last for shorter visits
+                ax.plot(wgrid, pf, color=colors[v], lw=1.6)
+                ax.set_xlim(self.XLIM); ax.set_ylim(ylim)
+                ax.xaxis.set_major_locator(ticker.MultipleLocator(100))
+                ax.set_xlabel(r'Wavelength ($\AA$)', fontsize=9)
+                ax.set_ylabel('Albedo', fontsize=8)
+                ax.set_title(f"{v} frmid {fid}", fontsize=9)
+                ax.grid(True, ls='--', lw=0.4, alpha=0.5)
+
+        anim = FuncAnimation(fig, draw, frames=n_anim, interval=1000 / fps)
+        os.makedirs(self.output_dir, exist_ok=True)
+        out = os.path.join(self.output_dir, "albedo_grid.gif")
+        anim.save(out, writer=PillowWriter(fps=fps))
+        plt.close(fig)
+        print(f"Saved {out}")
+
+    def _grid_gif_run(self, fps=2):
+        """Build the per-frame albedo curves and write the grid GIF."""
+        wgrid, curves = self._frame_albedo_curves()
+        if wgrid is not None and curves:
+            self._grid_gif(wgrid, curves, fps=fps)
+        else:
+            print("  albedo GIF: no per-frame curves to animate")
 
     # ------------------------------ driver ------------------------------
     def _visits(self):
@@ -560,4 +661,6 @@ class Albedo:
                 self.plot_albedo(visit, cw, refl, sh, wfit, pfit, efit)
         if results:
             self.plot_grid(results)
+        if self.save:
+            self._grid_gif_run()      # frame-by-frame albedo animation
         return results
