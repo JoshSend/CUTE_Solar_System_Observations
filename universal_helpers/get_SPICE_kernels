@@ -6,15 +6,16 @@ pip install -U planetmapper truststore pandas
 """
 
 import truststore
+
 truststore.inject_into_ssl()
 
 from planetmapper.kernel_downloader import download_urls
 
 BASE = "https://naif.jpl.nasa.gov/pub/naif/generic_kernels"
 download_urls(
-    f"{BASE}/lsk/naif0012.tls",                  # leapseconds  (done)
-    f"{BASE}/pck/pck00011.tpc",                  # orientation  (done)
-    f"{BASE}/spk/planets/de440s.bsp",            # ephemeris    (done)
-    f"{BASE}/spk/satellites/mar099s.bsp",        # Mars: 499 + Phobos/Deimos  <-- was mar097
+    f"{BASE}/lsk/naif0012.tls",  # leapseconds  (done)
+    f"{BASE}/pck/pck00011.tpc",  # orientation  (done)
+    f"{BASE}/spk/planets/de440s.bsp",  # ephemeris    (done)
+    f"{BASE}/spk/satellites/mar099s.bsp",  # Mars: 499 + Phobos/Deimos  <-- was mar097
     f"{BASE}/spk/satellites/ura184_part-3.bsp",  # Uranus: 799 + major moons
 )
