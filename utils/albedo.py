@@ -28,7 +28,7 @@ IMPORTANT -- two settings must mirror how subtraction.py produced the CSVs:
     AU geometry); the solar prediction here is built in whichever frame matches,
     so the distance terms cancel exactly either way.
 
-@author: jose5987
+@author: joshua.sendgikoski@lasp.colorado.edu
 """
 
 import os
@@ -268,7 +268,7 @@ class Albedo:
     MGII_A        = 2800.0
     MATCH_RES     = True           # degrade the TSIS-HSRS solar down to CUTE's R (CUTE untouched)
     R_CUTE        = 700.0          # CUTE resolving power -- the TARGET; CUTE flux is NOT degraded
-    R_HSRS        = 2700.0         # TSIS-HSRS solar resolving power (degraded down to R_CUTE)
+    R_HSRS        = 2800.0         # TSIS-HSRS solar resolving power (degraded down to R_CUTE)
     ALIGN         = True           # cross-correlate solar onto CUTE wavelengths
     MAX_LAG_PIX   = 40
     SOLAR_WAVE_UNIT = 'nm'         # solar-file wavelength unit (sun_rotation -> nm)
