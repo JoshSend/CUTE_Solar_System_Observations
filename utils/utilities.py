@@ -15,6 +15,11 @@ from utils.subtraction import Subtraction
 
 # ====== Visit Info dictionary ======
 # ---- frames to exclude ----
+PLANETS = [
+    "mars",
+    "uranus",
+    "jupiter",
+]
 SKIP_FRMID = {
     "mars": {4929},  # Mars not in frame
     "uranus": {3152},  # Uranus not in frame
@@ -113,6 +118,7 @@ class utils:
         self.wv_soln_dir = self.utils_dir / "flight_quad_wavelength_solution_final.dat"
         self.eff_area_dir = self._get_eff_area_dir()
 
+        self.planets = PLANETS
         # ---- Dictionaries ----
         self.SKIP_FRMID = SKIP_FRMID
         self.BRIGHTEST = BRIGHTEST
@@ -121,14 +127,20 @@ class utils:
         self.PHASE_ANGLE = PHASE_ANGLE
 
     def _get_eff_area_dir(self):
-        name = (
-            "cute_recalculated_effa_2026.txt"
-            if self.p == "jupiter"
-            else "cute_recalculated_effa_2025.txt"
-        )
+        if self.p == "jupiter":
+            name = "cute_recalculated_effa_2026.txt"
+        else:
+            name = "cute_recalculated_effa_2025.txt"
         return self.utils_dir / name
 
+    def _check_planet(self):
+        if self.p not in self.planets:
+            print(f"ERROR: {self.p} is not a valid planet input.")
+        else:
+            pass
+
     def run(self):
+        self._check_planet()
         p = self.p  # local alias so every branch can use `p` safely
 
         if self.mode == "subtract":
@@ -222,4 +234,4 @@ class utils:
             solsystem.map_solar_system()
 
         else:
-            print("that's not finished yet.")
+            print(f"ERROR: {self.mode} is not a valid MODE input.")

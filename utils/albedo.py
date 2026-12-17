@@ -347,14 +347,14 @@ class Albedo:
     FLUX_IS_NORMALIZED = True  # == subtraction.NORMALIZE (flux pre-scaled to 1 AU)
 
     # ---- analysis knobs (cute_mars2025 defaults) ----
-    XLIM = (2500, 3300)  # CUTE NUV bandpass (Angstrom)
+    XLIM = (2479, 3306)  # CUTE NUV bandpass (Angstrom)
     METHOD = "logsmooth"  # 'logsmooth' | 'mlr'
     R_ALB = 180.0  # logsmooth albedo resolving power
     MED_A = 7.0  # logsmooth median prefilter width (A)
     ALBEDO_SCALE_A = 80.0  # mlr B-spline knot spacing (A)
     MGII_A = 2800.0
     MATCH_RES = True  # degrade the TSIS-HSRS solar down to CUTE's R (CUTE untouched)
-    R_CUTE = 700.0  # CUTE resolving power -- the TARGET; CUTE flux is NOT degraded
+    R_CUTE = 750.0  # CUTE resolving power -- the TARGET; CUTE flux is NOT degraded
     R_HSRS = 2800.0  # TSIS-HSRS solar resolving power (degraded down to R_CUTE)
     ALIGN = True  # cross-correlate solar onto CUTE wavelengths
     MAX_LAG_PIX = 40
@@ -763,8 +763,8 @@ class Albedo:
         for ax in axf[n_panels:]:
             ax.axis("off")
         fig.suptitle(
-            f"{self.planet.capitalize()} NUV albedo (frame-by-frame)", fontsize=16
-        )
+            f"{self.planet.capitalize()} NUV albedo " + r"(2479-3306 $\mathrm{\AA}$)"
+        )  # fontsize=16
 
         def draw(i):
             for ax, v in zip(axf, visits):

@@ -37,8 +37,8 @@ class Diagnostic:
     )
 
     # analysis band for the frame-level integrated-flux diagnostics
-    WMIN, WMAX = 2500.0, 3300.0
-    XLIM = (2500, 3300)  # overlay / correlation display band
+    WMIN, WMAX = 2479.0, 3306.0
+    XLIM = (2479, 3306)  # overlay / correlation display band
     BOX_PTS = 15  # boxcar smoothing for overlaid spectra
 
     _CORR_COLORS = plt.cm.viridis(np.linspace(0, 0.85, 12))

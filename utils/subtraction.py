@@ -511,7 +511,7 @@ class Subtraction:
         ax.set_ylabel(r"Flux (10$^{-9}$ erg s$^{-1}$ cm$^{-2}$ $\AA^{-1}$)")
         ax.set_title(title)
         ax.grid(True, ls="--", lw=0.5, alpha=0.4)
-        ax.set_xlim(2500, 3300)
+        ax.set_xlim(2479, 3306)
         ax.set_xticks(np.arange(2500, 3301, 100))
         self._emit(fig, out)
 
@@ -571,7 +571,7 @@ class Subtraction:
         cmap = plt.colormaps.get_cmap("tab10")
         colors = {v: cmap(i % 10) for i, v in enumerate(visits)}
         wave = self.wv_soln
-        band = (wave >= 2500) & (wave <= 3300)
+        band = (wave >= 2479) & (wave <= 3306)
         ymax = max(
             np.nanmax(gaussian_filter1d(fl, 6)[band])
             for v in visits
@@ -598,7 +598,7 @@ class Subtraction:
                     min(i, len(frames) - 1)
                 ]  # hold last for shorter visits
                 ax.plot(wave, gaussian_filter1d(fl, 6), color=colors[v], lw=1.5)
-                ax.set_xlim(2500, 3300)
+                ax.set_xlim(2479, 3306)
                 ax.set_ylim(ylim)
                 ax.set_xticks(np.arange(2500, 3301, 100))
                 ax.set_xlabel("Wavelength (\u00c5)", fontsize=9)
