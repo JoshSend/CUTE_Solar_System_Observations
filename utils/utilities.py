@@ -100,12 +100,33 @@ PHASE_ANGLE = {
     "uranus": URANUS_PHASE_ANGLE,
     "jupiter": JUPITER_PHASE_ANGLE,
 }
+MARS_LONGITUDE = {
+    "Visit1": 13.91,
+    "Visit2": 2.35,
+    "Visit3": -1.58,
+    "Visit4": -6.06,
+    "Visit5": -10.04,
+    "Visit7": -18.02,
+    "Visit8": -25.46,
+    "Visit9": -41.16,
+}
+URANUS_LONGITUDE = {
+    "Visit3": 49.74,
+    "Visit5": 26.50,
+}
+JUPITER_LONGITUDE = {}
+LONGITUDE = {
+    "mars": MARS_LONGITUDE,
+    "uranus": URANUS_LONGITUDE,
+    "jupiter": JUPITER_LONGITUDE,
+}
 
 
 class utils:
-    def __init__(self, planet: str, mode: str, save: bool = True):
+    def __init__(self, planet: str, mode: str, wv_range: tuple, save: bool = True):
         self.p = planet.lower()
         self.mode = mode.lower()
+        self.wv_range = wv_range
         self.SAVE = save
 
         # ---- Directories ----
@@ -125,6 +146,7 @@ class utils:
         self.EARTH_AU = EARTH_AU
         self.SUN_AU = SUN_AU
         self.PHASE_ANGLE = PHASE_ANGLE
+        self.LONGITUDE = LONGITUDE
 
     def _get_eff_area_dir(self):
         if self.p == "jupiter":
@@ -139,11 +161,27 @@ class utils:
         else:
             pass
 
+    def _longitudes(self, p):
+        """Heliographic longitudes for the diagnostic summary's albedo-vs-longitude
+        panel: the hand-filled LONGITUDE override if present, else computed from sunpy
+        via plot_solar_system. Returns {} (panel is skipped) if neither is available."""
+        lon = dict(self.LONGITUDE.get(p, {}))
+        if lon:
+            return lon
+        try:
+            return Solar_System.planet_longitudes(p)
+        except Exception as e:
+            print(
+                f"  could not compute {p} longitudes via sunpy ({e}); "
+                f"the albedo-vs-longitude panel will be skipped"
+            )
+            return {}
+
     def run(self):
         self._check_planet()
         p = self.p  # local alias so every branch can use `p` safely
 
-        if self.mode == "subtract":
+        if self.mode == "all":
             sub = Subtraction(
                 planet=p,
                 obs_dir=self.base_dir / "CUTE_observations",
@@ -156,6 +194,78 @@ class utils:
                 earth_au=self.EARTH_AU.get(p, {}),
                 sun_au=self.SUN_AU.get(p, {}),
                 phase_angle=self.PHASE_ANGLE.get(p, {}),
+                wv_range=self.wv_range,
+            )
+            alb = Albedo(
+                planet=p,
+                obs_dir=self.base_dir / "CUTE_observations",
+                output_dir=self.base_dir / "outputs" / "Albedo",
+                csv_dir=self.base_dir / "outputs" / "Spectra",
+                sol_dir=self.base_dir / "Solar_spectra",
+                save=self.SAVE,
+                brightest=self.BRIGHTEST.get(p, {}),
+                skip=self.SKIP_FRMID.get(p, set()),
+                earth_au=self.EARTH_AU.get(p, {}),
+                sun_au=self.SUN_AU.get(p, {}),
+                phase_angle=self.PHASE_ANGLE.get(p, {}),
+                wv_range=self.wv_range,
+            )
+            dglw = Dayglow(
+                planet=p,
+                obs_dir=self.base_dir / "CUTE_observations",
+                output_dir=self.base_dir / "outputs" / "Dayglow",
+                csv_dir=self.base_dir / "outputs" / "Spectra",
+                sol_dir=self.base_dir / "Solar_spectra",
+                save=self.SAVE,
+                brightest=self.BRIGHTEST.get(p, {}),
+                skip=self.SKIP_FRMID.get(p, set()),
+                earth_au=self.EARTH_AU.get(p, {}),
+                sun_au=self.SUN_AU.get(p, {}),
+                phase_angle=self.PHASE_ANGLE.get(p, {}),
+                wv_range=self.wv_range,
+            )
+            diag = Diagnostic(
+                planet=p,
+                obs_dir=self.base_dir / "CUTE_observations",
+                output_dir=self.base_dir / "outputs" / "Diagnostic",
+                csv_dir=self.base_dir / "outputs" / "Spectra",
+                sol_dir=self.base_dir / "Solar_spectra",
+                save=self.SAVE,
+                brightest=self.BRIGHTEST.get(p, {}),
+                skip=self.SKIP_FRMID.get(p, set()),
+                earth_au=self.EARTH_AU.get(p, {}),
+                sun_au=self.SUN_AU.get(p, {}),
+                phase_angle=self.PHASE_ANGLE.get(p, {}),
+                wv_range=self.wv_range,
+                longitude=self._longitudes(p),
+            )
+            print(
+                "==============================================================================================\n"
+                + "Running Subtraction, Albedo, Dayglow, and Diagnostic computations\n(This may take a while)\n"
+            )
+            print("Running subtractions...")
+            sub.run_spectra()
+            print("Subtraction complete. \n" + "\n" + "Running albedo...")
+            alb.run_spectra()
+            print("Albedo complete. \n" + "\n" + "Running dayglow...")
+            dglw.run_spectra()
+            print("Dayglow complete. \n" + "\n" + "Running diagnostic...")
+            diag.run_diagnostic()
+
+        elif self.mode == "subtract":
+            sub = Subtraction(
+                planet=p,
+                obs_dir=self.base_dir / "CUTE_observations",
+                output_dir=self.base_dir / "outputs" / "Spectra",
+                wv_soln_dir=self.wv_soln_dir,
+                eff_area_dir=self.eff_area_dir,
+                save=self.SAVE,
+                brightest=self.BRIGHTEST.get(p, {}),
+                skip=self.SKIP_FRMID.get(p, set()),
+                earth_au=self.EARTH_AU.get(p, {}),
+                sun_au=self.SUN_AU.get(p, {}),
+                phase_angle=self.PHASE_ANGLE.get(p, {}),
+                wv_range=self.wv_range,
             )
             sub.run_spectra()
 
@@ -172,6 +282,7 @@ class utils:
                 earth_au=self.EARTH_AU.get(p, {}),
                 sun_au=self.SUN_AU.get(p, {}),
                 phase_angle=self.PHASE_ANGLE.get(p, {}),
+                wv_range=self.wv_range,
             )
             alb.run_spectra()
 
@@ -188,6 +299,7 @@ class utils:
                 earth_au=self.EARTH_AU.get(p, {}),
                 sun_au=self.SUN_AU.get(p, {}),
                 phase_angle=self.PHASE_ANGLE.get(p, {}),
+                wv_range=self.wv_range,
             )
             dglw.run_spectra()
 
@@ -204,6 +316,8 @@ class utils:
                 earth_au=self.EARTH_AU.get(p, {}),
                 sun_au=self.SUN_AU.get(p, {}),
                 phase_angle=self.PHASE_ANGLE.get(p, {}),
+                wv_range=self.wv_range,
+                longitude=self._longitudes(p),
             )
             diag.run_diagnostic()
 
@@ -220,6 +334,7 @@ class utils:
                 earth_au=self.EARTH_AU.get(p, {}),
                 sun_au=self.SUN_AU.get(p, {}),
                 phase_angle=self.PHASE_ANGLE.get(p, {}),
+                wv_range=self.wv_range,
             )
             track.run()
 

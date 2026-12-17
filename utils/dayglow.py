@@ -121,7 +121,7 @@ class Dayglow(Albedo):
 
         Built in the SAME distance frame as the CUTE flux (see albedo.py). The
         reflected sunlight removed is the albedo-weighted solar model, so what is
-        left is the planet's emission. Outside XLIM the result is NaN.
+        left is the planet's emission. Outside wv_range the result is NaN.
         """
         R_body_au = R_BODY_AU[self.planet]
 
@@ -166,7 +166,7 @@ class Dayglow(Albedo):
         fsl = f_slit if (f_slit is not None and f_slit > 0) else 1.0
 
         # --- reflected-sunlight model to remove ---
-        band = self.XLIM
+        band = self.wv_range
         if self.SUBTRACT_MODE == "scale":
             m = (
                 (cw >= band[0])
@@ -237,7 +237,7 @@ class Dayglow(Albedo):
         pa = self.phase_angle.get(visit)
         ttl = visit if pa is None else f"{visit}  (a={pa:.1f} deg, shift {sh:+.1f} A)"
         ax.set_title(ttl, fontsize=9)
-        ax.set_xlim(self.XLIM)
+        ax.set_xlim(self.wv_range)
         ax.xaxis.set_major_locator(ticker.MultipleLocator(100))
         ax.grid(True, ls="--", lw=0.5, alpha=0.5)
         if self.YMAX and self.YMAX > 0:
@@ -314,7 +314,7 @@ class Dayglow(Albedo):
                 f"subtract_mode={self.SUBTRACT_MODE}; method={self.METHOD}; "
                 f"phase_angle={pa}; solar shift {sh:+.2f} A; "
                 f"normalized_input={self.FLUX_IS_NORMALIZED}; "
-                f"flux 1e-9 erg/s/cm2/A; band {self.XLIM[0]}-{self.XLIM[1]} A\n"
+                f"flux 1e-9 erg/s/cm2/A; band {self.wv_range[0]}-{self.wv_range[1]} A\n"
                 f"wavelength_A,dayglow,dayglow_smooth,dayglow_err"
             ),
             comments="# ",
@@ -388,7 +388,8 @@ class Dayglow(Albedo):
         for ax in axf[n_panels:]:
             ax.axis("off")
         fig.suptitle(
-            f"{self.planet.capitalize()} NUV dayglow (frame-by-frame)", fontsize=16
+            f"{self.planet.capitalize()} NUV dayglow ({self.wv_range[0]}-{self.wv_range[1]} "
+            + r"$\mathrm{\AA}$)"
         )
 
         def draw(i):
@@ -398,7 +399,7 @@ class Dayglow(Albedo):
                 fid, pf = frames[min(i, len(frames) - 1)]
                 ax.axhline(0, color="0.5", lw=0.7, alpha=0.6)
                 ax.plot(wgrid, pf, color=colors[v], lw=1.4)
-                ax.set_xlim(self.XLIM)
+                ax.set_xlim(self.wv_range)
                 ax.set_ylim(ylim)
                 ax.xaxis.set_major_locator(ticker.MultipleLocator(100))
                 ax.set_xlabel(r"Wavelength ($\AA$)", fontsize=9)
@@ -415,6 +416,8 @@ class Dayglow(Albedo):
 
     # -------------------------------- driver --------------------------------
     def run_spectra(self):
+        from tqdm import tqdm
+
         visits = self._visits()
         if not visits:
             print(
@@ -427,21 +430,27 @@ class Dayglow(Albedo):
             f"subtract_mode={self.SUBTRACT_MODE}; normalized_input={self.FLUX_IS_NORMALIZED}"
         )
         results = {}
+        bar = tqdm(
+            total=len(visits), desc=f"{self.planet.capitalize()} dayglow", unit="visit"
+        )
         for visit in visits:
             try:
                 cur = self._curve_for(visit)
             except (FileNotFoundError, KeyError) as e:
-                print(f"  {visit}: skipped ({e})")
+                tqdm.write(f"  {visit}: skipped ({e})")
+                bar.update(1)
                 continue
             results[visit] = cur
             cw, dglow, sh, _wsm, dsm, _derr = cur
-            print(
+            tqdm.write(
                 f"  {visit}: solar shift {sh:+.2f} A, "
                 f"peak dayglow = {np.nanmax(dsm):.4g}, rms = {np.nanstd(dglow):.4g}"
             )
             if self.save:
                 self.save_csv(visit, cur)
                 self.plot_dayglow(visit, cur)
+            bar.update(1)
+        bar.close()
         if results:
             self.plot_grid(results)
         if self.save:

@@ -6,12 +6,15 @@ Targets: Mars, Uranus, Jupiter, Venus
 @author: joshua.sendgikoski@lasp.colorado.edu
 """
 
+# fmt: off
 # User Inputs
-Planet: str = "uranus"  # Mars | Jupiter | Uranus
+Planet: str = "mars"  # Mars | Jupiter | Uranus
 MODE: str = (
-    "dayglow"  # subtract | albedo | dayglow | solar_system | tracking | diagnostic
+    "diagnostic"  # all | subtract | albedo | dayglow | solar_system | tracking | diagnostic
 )
+wv_range: tuple[int, int] = (2900, 3306)  # wavelength range (Angstroms)
 SAVE: bool = True  # True: writes to output; False: Show on screen
+# fmt: on
 
 """
 Planets:
@@ -22,6 +25,10 @@ Planets:
 
 Modes:
     All computation/logic files are in the CUTE_Solar_system_Observations/utils folder
+    - All;
+        Runs the "subtract", "albedo", "dayglow", and "diagnostic" modes. 
+        Useful for when re-computing datasets, may take a while.
+
     - Subtract; subtraction.py
         Summary: Performs background subtraction from raw CUTE data files, and saves flux(wavelength)
         CSVs and generates images for individual frames, viists, and all visits in Planet data.
@@ -74,6 +81,7 @@ def main():
     query = utils(
         planet=Planet,
         mode=MODE,
+        wv_range=wv_range,
         save=SAVE,
     )
     query.run()

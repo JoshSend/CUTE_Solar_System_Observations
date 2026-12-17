@@ -117,6 +117,7 @@ class Subtraction:
         obs_dir: str,
         wv_soln_dir: str,
         eff_area_dir: str,
+        wv_range: tuple[int, int],
         save: bool = False,
         brightest=None,
         skip=None,
@@ -126,6 +127,7 @@ class Subtraction:
     ):
         self.save = save
         self.planet = planet  # selected planet
+        self.wv_range = wv_range  # wavelength range
         self.output_dir = output_dir  # output directory for CSV and images
         self.obs_dir = obs_dir  # observation directory
         self.eff_area_dir = eff_area_dir  # effective area directory
@@ -511,7 +513,7 @@ class Subtraction:
         ax.set_ylabel(r"Flux (10$^{-9}$ erg s$^{-1}$ cm$^{-2}$ $\AA^{-1}$)")
         ax.set_title(title)
         ax.grid(True, ls="--", lw=0.5, alpha=0.4)
-        ax.set_xlim(2479, 3306)
+        ax.set_xlim(self.wv_range)
         ax.set_xticks(np.arange(2500, 3301, 100))
         self._emit(fig, out)
 
@@ -548,6 +550,10 @@ class Subtraction:
         os.makedirs(os.path.dirname(out), exist_ok=True)
         w = R["spec"].spectral_axis.value
         fl = R["spec"].flux.value
+        lo, hi = self.wv_range
+        b = (w >= lo) & (w <= hi) & np.isfinite(fl)
+        _trap = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
+        integ = float(_trap(fl[b], w[b])) if b.sum() > 1 else float("nan")
         with open(out, "w", newline="") as f:
             wr = csv.writer(f)
             wr.writerow(["wave", "flux", "n_hotsci", "n_hotdk"])
@@ -555,6 +561,10 @@ class Subtraction:
                 wr.writerow(
                     [f"{row[0]:.6e}", f"{row[1]:.6e}", int(row[2]), int(row[3])]
                 )
+            # integrated flux over wv_range, as a trailing comment so the
+            # genfromtxt(names=True) readers in diagnostic.py still parse cleanly
+            f.write(f"# integrated_flux_{int(lo)}_{int(hi)}A = {integ:.6e}\n")
+        return out
 
     def _grid_gif(self, visit_specs, fps=2):
         """Animated grid, one panel per visit, stepping through each visit's (fitted)
@@ -571,7 +581,7 @@ class Subtraction:
         cmap = plt.colormaps.get_cmap("tab10")
         colors = {v: cmap(i % 10) for i, v in enumerate(visits)}
         wave = self.wv_soln
-        band = (wave >= 2479) & (wave <= 3306)
+        band = (wave >= self.wv_range[0]) & (wave <= self.wv_range[1])
         ymax = max(
             np.nanmax(gaussian_filter1d(fl, 6)[band])
             for v in visits
@@ -588,7 +598,11 @@ class Subtraction:
         axf = axes.ravel()
         for ax in axf[n_panels:]:
             ax.axis("off")
-        fig.suptitle(f"{self.planet.capitalize()} NUV Spectra with CUTE", fontsize=16)
+        title: str = (
+            f"{self.planet.capitalize()} NUV Spectra with CUTE ({self.wv_range[0]}-{self.wv_range[1]} "
+            + r"$\mathrm{\AA}$)"
+        )
+        fig.suptitle(title, fontsize=16)
 
         def draw(i):
             for ax, v in zip(axf, visits):
@@ -598,7 +612,7 @@ class Subtraction:
                     min(i, len(frames) - 1)
                 ]  # hold last for shorter visits
                 ax.plot(wave, gaussian_filter1d(fl, 6), color=colors[v], lw=1.5)
-                ax.set_xlim(2479, 3306)
+                ax.set_xlim(self.wv_range)
                 ax.set_ylim(ylim)
                 ax.set_xticks(np.arange(2500, 3301, 100))
                 ax.set_xlabel("Wavelength (\u00c5)", fontsize=9)

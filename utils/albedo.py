@@ -48,6 +48,8 @@ ARCSEC = 206264.806
 W_TO_CGS = 100.0  # 1 W/m^2/nm = 100 erg/s/cm^2/A
 CUTE_UNIT = 1e-9  # CUTE flux stored in units of 1e-9 erg/s/cm^2/A
 
+_trap = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
+
 # equatorial radii (km) -> apparent disk size and the 1/Delta^2 dilution
 R_BODY_KM = {"mars": 3389.5, "uranus": 25362.0, "jupiter": 69911.0}
 R_BODY_AU = {p: r / AU_KM for p, r in R_BODY_KM.items()}  # mars -> 2.266e-5
@@ -347,7 +349,7 @@ class Albedo:
     FLUX_IS_NORMALIZED = True  # == subtraction.NORMALIZE (flux pre-scaled to 1 AU)
 
     # ---- analysis knobs (cute_mars2025 defaults) ----
-    XLIM = (2479, 3306)  # CUTE NUV bandpass (Angstrom)
+    # XLIM = self.wv_range  # CUTE NUV bandpass (Angstrom)
     METHOD = "logsmooth"  # 'logsmooth' | 'mlr'
     R_ALB = 180.0  # logsmooth albedo resolving power
     MED_A = 7.0  # logsmooth median prefilter width (A)
@@ -373,6 +375,7 @@ class Albedo:
         obs_dir: str,
         csv_dir: str,
         sol_dir: str,
+        wv_range: tuple[int, int],
         save: bool = False,
         brightest=None,
         skip=None,
@@ -383,6 +386,7 @@ class Albedo:
     ):
         self.save = save
         self.planet = planet.lower()  # selected planet
+        self.wv_range = wv_range  # wavelength range
         self.output_dir = str(output_dir)  # output directory for CSV and images
         self.obs_dir = str(obs_dir)  # observation directory
         self.csv_dir = str(csv_dir)  # subtraction.py flux CSV root
@@ -477,25 +481,23 @@ class Albedo:
         return slit_fill_fraction(self.planet, across, along, ea)
 
     # ------------------------- reflectance/albedo -----------------------
-    def reflectance_curve(
-        self, cute_csv, solar_file, earth_au, phase_angle=None, f_slit=None
-    ):
-        """
-        Returns (cw, refl, shift_A, fit_wave, fit_albedo, fit_err).
-        `refl` is the full F_CUTE/F_pred ratio on the CUTE grid (phase- and
-        slit-corrected to albedo p); fit_* is the smooth albedo curve
-        with 1-sigma errors on an n_grid grid.
+    def _cute_and_solar(self, cute_csv, solar_file, earth_au):
+        """Read the CUTE flux CSV and build the predicted reflected solar flux on
+        the CUTE grid, in the SAME distance frame and units as the CUTE flux:
+        degraded from the TSIS-HSRS resolving power down to CUTE's, distance-matched,
+        and cross-correlation aligned. Shared by reflectance_curve and band_scalars
+        so both see an identical solar prediction.
 
-        The solar prediction is built in the SAME distance frame as the CUTE flux:
           FLUX_IS_NORMALIZED (subtraction normalized to 1 AU): use the 1-AU solar
             column and dilute only by R_body^2 (Earth, Sun both at 1 AU).
           else (raw observed flux): use the at-planet solar column and dilute by
             (R_body / Delta)^2.
-        Either way the planet's distances cancel and `refl` is a true albedo.
-        """
+
+        Returns (cw, cf, solar_on_cw, shift_A); cf and solar_on_cw are both in
+        CUTE units (1e-9 erg/s/cm^2/A)."""
         R_body_au = R_BODY_AU[self.planet]
 
-        # --- CUTE flux CSV (1e-9 erg/s/cm^2/A) ---
+        # --- CUTE flux CSV (1e-9 erg/s/cm^2/A), native resolution ---
         d = np.genfromtxt(cute_csv, delimiter=",", names=True)
         nmn = d.dtype.names
         cw = np.asarray(d["wave"] if "wave" in nmn else d[nmn[0]], float)
@@ -522,7 +524,6 @@ class Albedo:
         # CUTE flux is used at its NATIVE resolution -- never degraded. Only the
         # higher-resolution TSIS-HSRS solar is brought down to CUTE's resolving
         # power (R_HSRS -> R_CUTE) so the solar lines cancel cleanly in the ratio.
-        cute_m = cf
         solar_r = (
             _degrade_to_R(sw, solar_pred, self.R_HSRS, self.R_CUTE)
             if self.MATCH_RES
@@ -532,8 +533,21 @@ class Albedo:
 
         sh = 0.0
         if self.ALIGN:
-            sh = _xcorr_shift(cw, cute_m, solar_on_cw, self.MAX_LAG_PIX)
+            sh = _xcorr_shift(cw, cf, solar_on_cw, self.MAX_LAG_PIX)
             solar_on_cw = np.interp(cw - sh, cw, solar_on_cw)
+        return cw, cf, solar_on_cw, sh
+
+    def reflectance_curve(
+        self, cute_csv, solar_file, earth_au, phase_angle=None, f_slit=None
+    ):
+        """
+        Returns (cw, refl, shift_A, fit_wave, fit_albedo, fit_err).
+        `refl` is the full F_CUTE/F_pred ratio on the CUTE grid (phase- and
+        slit-corrected to albedo p); fit_* is the smooth albedo curve
+        with 1-sigma errors on an n_grid grid.
+        """
+        cw, cf, solar_on_cw, sh = self._cute_and_solar(cute_csv, solar_file, earth_au)
+        cute_m = cf
 
         with np.errstate(divide="ignore", invalid="ignore"):
             refl = cute_m / solar_on_cw
@@ -552,7 +566,7 @@ class Albedo:
                 solar_on_cw,
                 phase=phase_f,
                 f_slit=fsl,
-                band=self.XLIM,
+                band=self.wv_range,
                 R_alb=self.R_ALB,
                 med_A=self.MED_A,
             )
@@ -563,7 +577,7 @@ class Albedo:
                 solar_on_cw,
                 phase=phase_f,
                 f_slit=fsl,
-                band=self.XLIM,
+                band=self.wv_range,
                 albedo_scale_A=self.ALBEDO_SCALE_A,
                 mgii_A=self.MGII_A,
             )
@@ -583,6 +597,51 @@ class Albedo:
             f_slit=self._f_slit(visit),
         )
 
+    # -------------------- per-visit scalar band metrics -----------------
+    def band_scalars(self, visit):
+        """Single-number summaries for a visit, used by the diagnostic summary plot
+        and written into the per-visit albedo CSV header:
+
+          integrated_cute_flux  : integral of F_CUTE over wv_range (CUTE units)
+          integrated_solar_flux : integral of the predicted reflected solar flux
+                                  over wv_range, in the SAME frame/units as CUTE
+                                  (so integrated_cute / integrated_solar ~ albedo)
+          band_avg_albedo       : mean of the fitted albedo across wv_range
+          albedo_std            : spread (1 sigma) of the fitted albedo across the band
+          albedo_var            : albedo_std**2
+        """
+        cc = self._find_csv(visit)
+        sf = self._find_solar(visit)
+        ea = self.earth_au.get(visit)
+        if ea is None and not self.FLUX_IS_NORMALIZED:
+            raise KeyError(f"no earth_au for {visit} (fill EARTH_AU in main.py)")
+        ea = ea if ea is not None else 1.0
+        cw, cf, solar_on_cw, _sh = self._cute_and_solar(cc, sf, ea)
+        lo, hi = self.wv_range
+        bc = (cw >= lo) & (cw <= hi) & np.isfinite(cf)
+        cute_int = float(_trap(cf[bc], cw[bc])) if bc.sum() > 1 else float("nan")
+        bs = (cw >= lo) & (cw <= hi) & np.isfinite(solar_on_cw)
+        solar_int = (
+            float(_trap(solar_on_cw[bs], cw[bs])) if bs.sum() > 1 else float("nan")
+        )
+        _cw, _refl, _sh2, wfit, pfit, _efit = self.reflectance_curve(
+            cc,
+            sf,
+            ea,
+            phase_angle=self.phase_angle.get(visit),
+            f_slit=self._f_slit(visit),
+        )
+        mb = (wfit >= lo) & (wfit <= hi) & np.isfinite(pfit)
+        amean = float(np.nanmean(pfit[mb])) if mb.any() else float("nan")
+        astd = float(np.nanstd(pfit[mb])) if mb.any() else float("nan")
+        return dict(
+            integrated_cute_flux=cute_int,
+            integrated_solar_flux=solar_int,
+            band_avg_albedo=amean,
+            albedo_std=astd,
+            albedo_var=astd**2,
+        )
+
     # ------------------------------ plots -------------------------------
     def _draw(self, ax, visit, cw, refl, sh, wfit, pfit, efit, color):
         ax.plot(cw, refl, color=color, lw=0.8, alpha=0.30)  # raw ratio
@@ -598,7 +657,7 @@ class Albedo:
         pa = self.phase_angle.get(visit)
         ttl = visit if pa is None else f"{visit}  (a={pa:.1f} deg, shift {sh:+.1f} A)"
         ax.set_title(ttl, fontsize=9)
-        ax.set_xlim(self.XLIM)
+        ax.set_xlim(self.wv_range)
         ax.xaxis.set_major_locator(ticker.MultipleLocator(100))
         ax.grid(True, ls="--", lw=0.5, alpha=0.5)
         if self.YMAX and self.YMAX > 0:
@@ -667,6 +726,33 @@ class Albedo:
         os.makedirs(self.output_dir, exist_ok=True)
         path = os.path.join(self.output_dir, f"{visit}_albedo.csv")
         pa = self.phase_angle.get(visit)
+
+        # per-visit scalar metrics, written into the header so diagnostic.py can
+        # read them back instead of recomputing (band-avg albedo, variance, and the
+        # integrated CUTE + solar fluxes for the albedo-vs-solar summary plot).
+        try:
+            ms = self.band_scalars(visit)
+        except Exception as e:
+            print(f"  {visit}: integrated-flux metrics not computed ({e})")
+            lo, hi = self.wv_range
+            mb = (wfit >= lo) & (wfit <= hi) & np.isfinite(pfit)
+            amean = float(np.nanmean(pfit[mb])) if mb.any() else float("nan")
+            astd = float(np.nanstd(pfit[mb])) if mb.any() else float("nan")
+            ms = dict(
+                integrated_cute_flux=float("nan"),
+                integrated_solar_flux=float("nan"),
+                band_avg_albedo=amean,
+                albedo_std=astd,
+                albedo_var=astd**2,
+            )
+        metrics_line = (
+            "metrics: "
+            f"band_avg_albedo={ms['band_avg_albedo']:.6e}; "
+            f"albedo_std={ms['albedo_std']:.6e}; "
+            f"albedo_var={ms['albedo_var']:.6e}; "
+            f"integrated_cute_flux={ms['integrated_cute_flux']:.6e}; "
+            f"integrated_solar_flux={ms['integrated_solar_flux']:.6e}"
+        )
         np.savetxt(
             path,
             np.column_stack([wfit, pfit, efit]),
@@ -675,7 +761,8 @@ class Albedo:
                 f"{self.planet} {visit} albedo; method={self.METHOD}; "
                 f"phase_angle={pa}; solar shift {sh:+.2f} A; "
                 f"normalized_input={self.FLUX_IS_NORMALIZED}; "
-                f"band {self.XLIM[0]}-{self.XLIM[1]} A\n"
+                f"band {self.wv_range[0]}-{self.wv_range[1]} A\n"
+                f"{metrics_line}\n"
                 f"wavelength_A,albedo,albedo_err"
             ),
             comments="# ",
@@ -763,7 +850,9 @@ class Albedo:
         for ax in axf[n_panels:]:
             ax.axis("off")
         fig.suptitle(
-            f"{self.planet.capitalize()} NUV albedo " + r"(2479-3306 $\mathrm{\AA}$)"
+            f"{self.planet.capitalize()} NUV albedo "
+            + f"({self.wv_range[0]}-{self.wv_range[1]}"
+            + r"$ \mathrm{\AA}$)"
         )  # fontsize=16
 
         def draw(i):
@@ -774,7 +863,7 @@ class Albedo:
                     min(i, len(frames) - 1)
                 ]  # hold last for shorter visits
                 ax.plot(wgrid, pf, color=colors[v], lw=1.6)
-                ax.set_xlim(self.XLIM)
+                ax.set_xlim(self.wv_range)
                 ax.set_ylim(ylim)
                 ax.xaxis.set_major_locator(ticker.MultipleLocator(100))
                 ax.set_xlabel(r"Wavelength ($\AA$)", fontsize=9)
@@ -814,6 +903,8 @@ class Albedo:
         return labels
 
     def run_spectra(self):
+        from tqdm import tqdm
+
         visits = self._visits()
         if not visits:
             print(
@@ -826,20 +917,26 @@ class Albedo:
             f"normalized_input={self.FLUX_IS_NORMALIZED}"
         )
         results = {}
+        bar = tqdm(
+            total=len(visits), desc=f"{self.planet.capitalize()} albedo", unit="visit"
+        )
         for visit in visits:
             try:
                 cw, refl, sh, wfit, pfit, efit = self._curve_for(visit)
             except (FileNotFoundError, KeyError) as e:
-                print(f"  {visit}: skipped ({e})")
+                tqdm.write(f"  {visit}: skipped ({e})")
+                bar.update(1)
                 continue
             results[visit] = (cw, refl, sh, wfit, pfit, efit)
-            print(
+            tqdm.write(
                 f"  {visit}: solar shift {sh:+.2f} A, "
                 f"median p = {np.nanmedian(pfit):.4f}"
             )
             if self.save:
                 self.save_csv(visit, sh, wfit, pfit, efit)
                 self.plot_albedo(visit, cw, refl, sh, wfit, pfit, efit)
+            bar.update(1)
+        bar.close()
         if results:
             self.plot_grid(results)
         if self.save:

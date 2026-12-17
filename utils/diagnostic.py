@@ -34,12 +34,16 @@ class Diagnostic:
         "brightness_correlation",
         "flux_overlay",
         "albedo_overlay",
+        "albedo_solar_summary",
     )
 
     # analysis band for the frame-level integrated-flux diagnostics
     WMIN, WMAX = 2479.0, 3306.0
-    XLIM = (2479, 3306)  # overlay / correlation display band
+    # XLIM = (2479, 3306)  # overlay / correlation display band
     BOX_PTS = 15  # boxcar smoothing for overlaid spectra
+
+    # visits left out of the CUTE-vs-solar linear fit (the summary plot's panel 1)
+    FLUX_FIT_EXCLUDE = {"mars": ["Visit1"], "uranus": [], "jupiter": []}
 
     _CORR_COLORS = plt.cm.viridis(np.linspace(0, 0.85, 12))
 
@@ -50,6 +54,7 @@ class Diagnostic:
         obs_dir: str,
         csv_dir: str,
         sol_dir: str,
+        wv_range: tuple[int, int],
         save: bool = False,
         brightest=None,
         skip=None,
@@ -57,9 +62,11 @@ class Diagnostic:
         sun_au=None,
         phase_angle=None,
         slit_offsets=None,
+        longitude=None,
     ):
         self.save = save
         self.planet = planet.lower()  # selected planet
+        self.wv_range = wv_range  # (lo, hi) analysis/display band (Angstrom)
         self.output_dir = str(output_dir)  # .../outputs/Diagnostic (flat)
         self.obs_dir = str(obs_dir)  # observation directory
         self.csv_dir = str(csv_dir)  # subtraction.py flux CSV root
@@ -72,6 +79,8 @@ class Diagnostic:
         self.sun_au = sun_au or {}
         self.phase_angle = phase_angle or {}
         self.slit_offsets = slit_offsets or {}
+        # {visit: heliographic longitude (deg)} from utilities.py / plot_solar_system
+        self.longitude = longitude or {}
 
     # --------------------------- file lookup ---------------------------
     def _all_csvs(self, root):
@@ -395,7 +404,7 @@ class Diagnostic:
         flux vs the brightest frame's flux with Pearson r. `fitted` selects the FITTED
         CSVs or the PRE-FIT CSVs (the latter shows the scatter before the per-frame fit
         aligns the frames)."""
-        xlim = self.XLIM
+        xlim = self.wv_range
         box_pts = self.BOX_PTS
         tag = "fitted" if fitted else "pre-fit"
         paths = sorted(
@@ -521,7 +530,7 @@ class Diagnostic:
             print("  flux_overlay: nothing to plot")
             plt.close(fig)
             return None
-        ax.set_xlim(self.XLIM)
+        ax.set_xlim(self.wv_range)
         ax.xaxis.set_major_locator(ticker.MultipleLocator(100))
         ax.set_xlabel(r"Wavelength ($\AA$)")
         ax.set_ylabel(r"Flux ($10^{-9}$ erg s$^{-1}$ cm$^{-2}$ $\AA^{-1}$)")
@@ -537,7 +546,7 @@ class Diagnostic:
     @staticmethod
     def _read_albedo_csv(path):
         """(wave_A, albedo, err) from an albedo.py CSV (all-comment '#' header,
-        columns wavelength_A, geometric_albedo, albedo_err)."""
+        columns wavelength_A, albedo, albedo_err)."""
         a = np.atleast_2d(np.genfromtxt(path, delimiter=",", comments="#"))
         w = a[:, 0].astype(float)
         p = a[:, 1].astype(float)
@@ -545,9 +554,9 @@ class Diagnostic:
         return w, p, e
 
     def plot_albedo_overlay(self):
-        """Every visit's geometric albedo on one axes, read from the
-        <visit>_albedo.csv files albedo.py writes to the sibling Albedo folder
-        (run albedo mode, with SAVE=True, first)."""
+        """Every visit's albedo on one axes, read from the <visit>_albedo.csv files
+        albedo.py writes to the sibling Albedo folder (run albedo mode, with
+        SAVE=True, first)."""
         visits = self._visit_labels()
         cmap = plt.colormaps.get_cmap("tab10")
         fig, ax = plt.subplots(figsize=(11, 5))
@@ -567,10 +576,10 @@ class Diagnostic:
             print("  albedo_overlay: no albedo CSVs found (run albedo mode first)")
             plt.close(fig)
             return None
-        ax.set_xlim(self.XLIM)
+        ax.set_xlim(self.wv_range)
         ax.xaxis.set_major_locator(ticker.MultipleLocator(100))
         ax.set_xlabel(r"Wavelength ($\AA$)")
-        ax.set_ylabel("Geometric albedo  $p$")
+        ax.set_ylabel("Albedo  $p$")
         ax.set_ylim(bottom=0)
         ax.set_title(f"{self.planet.capitalize()} NUV albedo - all visits")
         ax.grid(True, ls="--", lw=0.6, alpha=0.6)
@@ -578,6 +587,264 @@ class Diagnostic:
         fig.tight_layout()
         self._emit(fig, "brightest_albedo_overlay.png")
         return fig, ax
+
+    # ------------------- albedo-vs-solar summary (4 panels) -------------------
+    _METRIC_KEYS = (
+        "integrated_cute_flux",
+        "integrated_solar_flux",
+        "band_avg_albedo",
+        "albedo_std",
+        "albedo_var",
+    )
+
+    @staticmethod
+    def _read_albedo_metrics(path):
+        """Parse the 'metrics: key=val; ...' comment line albedo.py writes into
+        <visit>_albedo.csv. Returns a dict of the floats it finds (may be partial /
+        empty); the caller decides whether to fall back to recomputing."""
+        vals = {}
+        with open(path) as fh:
+            for line in fh:
+                if not line.lstrip().startswith("#"):
+                    break  # header is done
+                if "metrics" not in line and "=" not in line:
+                    continue
+                for part in line.lstrip("# ").split(";"):
+                    if "=" not in part:
+                        continue
+                    k, _, v = part.partition("=")
+                    # drop any leading label like "metrics:" before the key name
+                    k = k.strip().split()[-1] if k.strip() else ""
+                    if k in Diagnostic._METRIC_KEYS:
+                        try:
+                            vals[k] = float(v)
+                        except ValueError:
+                            pass
+        return vals
+
+    def _albedo_engine(self):
+        """An Albedo instance (save off) to recompute band metrics when a
+        <visit>_albedo.csv is missing its metrics header. None if albedo.py can't
+        be imported here."""
+        try:
+            from .albedo import Albedo
+        except ImportError:
+            try:
+                from albedo import Albedo
+            except Exception as e:
+                print(f"  albedo engine unavailable ({e}); need albedo CSV metrics")
+                return None
+        try:
+            return Albedo(
+                planet=self.planet,
+                output_dir=self.output_dir,
+                obs_dir=self.obs_dir,
+                csv_dir=self.csv_dir,
+                sol_dir=self.sol_dir,
+                wv_range=self.wv_range,
+                save=False,
+                brightest=self.brightest,
+                skip=self.skip,
+                earth_au=self.earth_au,
+                sun_au=self.sun_au,
+                phase_angle=self.phase_angle,
+                slit_offsets=self.slit_offsets,
+            )
+        except Exception as e:
+            print(f"  albedo engine could not start ({e})")
+            return None
+
+    def _band_metrics_all(self):
+        """{visit: metrics dict} for every visit. Prefers the metrics albedo.py wrote
+        into <visit>_albedo.csv (so nothing is recomputed); falls back to an Albedo
+        instance for any visit whose CSV lacks the full metrics header."""
+        visits = self._visit_labels()
+        out = {}
+        engine = None
+        engine_tried = False
+        for v in visits:
+            m = None
+            path = self._find_albedo_csv(v)
+            if path is not None:
+                parsed = self._read_albedo_metrics(path)
+                if all(
+                    k in parsed and np.isfinite(parsed[k]) for k in self._METRIC_KEYS
+                ):
+                    m = parsed
+            if m is None:
+                if not engine_tried:
+                    engine = self._albedo_engine()
+                    engine_tried = True
+                if engine is not None:
+                    try:
+                        m = engine.band_scalars(v)
+                    except Exception as e:
+                        print(f"  {v}: band metrics unavailable ({e})")
+                        m = None
+            if m is not None:
+                out[v] = m
+        return out
+
+    @staticmethod
+    def _annotate(ax, x, y, label):
+        if np.isfinite(x) and np.isfinite(y):
+            ax.annotate(
+                label, (x, y), fontsize=8, xytext=(4, 4), textcoords="offset points"
+            )
+
+    def plot_albedo_solar_summary(self):
+        """Four-panel per-visit summary over wv_range:
+          (1) integrated CUTE flux vs integrated solar flux, with a linear fit whose
+              excluded visits come from FLUX_FIT_EXCLUDE (slope ~ band-avg albedo);
+          (2) band-avg albedo vs integrated solar flux, with +/-1 sigma bars;
+          (3) albedo variance across the band vs integrated solar flux;
+          (4) band-avg albedo vs the planet's heliographic longitude (the panel that
+              replaces the old albedo-vs-dust placeholder).
+        All quantities are read from the albedo CSV metrics headers (recomputed via an
+        Albedo instance only where a header is missing)."""
+        metrics = self._band_metrics_all()
+        if not metrics:
+            print(
+                "  albedo_solar_summary: no per-visit metrics "
+                "(run albedo mode with SAVE=True first)"
+            )
+            return None
+        visits = [v for v in self._visit_labels() if v in metrics]
+
+        def arr(key):
+            return np.array([metrics[v].get(key, np.nan) for v in visits], float)
+
+        solar = arr("integrated_solar_flux")
+        cute = arr("integrated_cute_flux")
+        amean = arr("band_avg_albedo")
+        astd = arr("albedo_std")
+        avar = arr("albedo_var")
+        lon = np.array([self.longitude.get(v, np.nan) for v in visits], float)
+
+        # one consistent colour per visit across all four panels
+        cmap = plt.cm.plasma
+        n = len(visits)
+        colors = {v: cmap(i / max(n - 1, 1)) for i, v in enumerate(visits)}
+        if self.planet == "mars":
+            figsize = (16, 9)
+        figsize = (13, 9)
+        fig, axes = plt.subplots(2, 2, figsize=figsize)
+        (ax1, ax2), (ax3, ax4) = axes
+
+        # --- panel 1: CUTE flux vs solar flux (+ linear fit) ---
+        for v, s, c in zip(visits, solar, cute):
+            ax1.scatter(s, c, color=colors[v], s=60, edgecolor="k", lw=0.5, zorder=3)
+            self._annotate(ax1, s, c, v)
+        excl = set(self.FLUX_FIT_EXCLUDE.get(self.planet, []))
+        fit_sel = np.array(
+            [
+                (v not in excl) and np.isfinite(s) and np.isfinite(c)
+                for v, s, c in zip(visits, solar, cute)
+            ]
+        )
+        if fit_sel.sum() >= 2:
+            sx, cy = solar[fit_sel], cute[fit_sel]
+            slope, intercept = np.polyfit(sx, cy, 1)
+            r = np.corrcoef(sx, cy)[0, 1] if sx.size > 1 else np.nan
+            xs = np.linspace(np.nanmin(solar), np.nanmax(solar), 100)
+            excl_txt = f" (w/o {', '.join(sorted(excl))})" if excl else ""
+            ax1.plot(
+                xs,
+                slope * xs + intercept,
+                color="0.4",
+                lw=1.5,
+                zorder=1,
+                label=f"linear fit{excl_txt}: slope={slope:.3f}, r={r:.2f}",
+            )
+            ax1.legend(loc="upper left", fontsize=9)
+        ax1.set_xlabel("integrated solar flux (per visit)")
+        ax1.set_ylabel("integrated CUTE flux (corrected)")
+        ax1.set_title("CUTE flux vs solar flux")
+        ax1.grid(True, ls="--", lw=0.5, alpha=0.5)
+
+        # --- panel 2: band-avg albedo vs solar flux (+/-1 sigma) ---
+        for v, s, a, e in zip(visits, solar, amean, astd):
+            ax2.errorbar(
+                s,
+                a,
+                yerr=e,
+                fmt="o",
+                color=colors[v],
+                ms=7,
+                ecolor="0.6",
+                elinewidth=1.2,
+                capsize=0,
+                mec="k",
+                mew=0.5,
+                zorder=3,
+            )
+            self._annotate(ax2, s, a, v)
+        ax2.errorbar(
+            [],
+            [],
+            yerr=[],
+            fmt="none",
+            ecolor="0.6",
+            elinewidth=1.2,
+            label=r"$\pm1\sigma$",
+        )
+        ax2.legend(loc="upper left", fontsize=9)
+        ax2.set_xlabel("integrated solar flux (per visit)")
+        ax2.set_ylabel("band-avg albedo (per visit)")
+        ax2.set_title("albedo vs solar flux")
+        ax2.grid(True, ls="--", lw=0.5, alpha=0.5)
+
+        # --- panel 3: albedo variance vs solar flux ---
+        for v, s, va in zip(visits, solar, avar):
+            ax3.scatter(s, va, color=colors[v], s=60, edgecolor="k", lw=0.5, zorder=3)
+            self._annotate(ax3, s, va, v)
+        ax3.set_xlabel("integrated solar flux (per visit)")
+        ax3.set_ylabel("albedo variance across band (per visit)")
+        ax3.set_title("albedo variance vs solar flux")
+        ax3.grid(True, ls="--", lw=0.5, alpha=0.5)
+
+        # --- panel 4: band-avg albedo vs planetary longitude ---
+        if np.isfinite(lon).any():
+            for v, l, a, e in zip(visits, lon, amean, astd):
+                if not np.isfinite(l):
+                    continue
+                ax4.errorbar(
+                    l,
+                    a,
+                    yerr=e,
+                    fmt="o",
+                    color=colors[v],
+                    ms=7,
+                    ecolor="0.6",
+                    elinewidth=1.2,
+                    capsize=0,
+                    mec="k",
+                    mew=0.5,
+                    zorder=3,
+                )
+                self._annotate(ax4, l, a, v)
+        else:
+            ax4.text(
+                0.5,
+                0.5,
+                "no longitude data\n(fill LONGITUDE in utilities.py\nor install sunpy)",
+                ha="center",
+                va="center",
+                transform=ax4.transAxes,
+                fontsize=10,
+                color="0.4",
+            )
+        ax4.set_xlabel("planetary heliographic longitude (deg)")
+        ax4.set_ylabel("band-avg albedo (per visit)")
+        ax4.set_title("albedo vs longitude")
+        ax4.grid(True, ls="--", lw=0.5, alpha=0.5)
+
+        fig.suptitle(
+            f"Wavelength Range: {self.wv_range[0]}–{self.wv_range[1]} Å", fontsize=14
+        )
+        fig.tight_layout(rect=[0, 0, 1, 0.97])
+        self._emit(fig, "albedo_solar_summary.png")
+        return fig, axes
 
     # ------------------------------ driver ------------------------------
     def run_diagnostic(self, which=None):
@@ -601,6 +868,8 @@ class Diagnostic:
                     self.plot_flux_overlay()
                 elif name == "albedo_overlay":
                     self.plot_albedo_overlay()
+                elif name == "albedo_solar_summary":
+                    self.plot_albedo_solar_summary()
                 else:
                     print(f"  unknown diagnostic {name!r}, skipping")
             except Exception as e:
