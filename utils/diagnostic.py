@@ -876,3 +876,21 @@ class Diagnostic:
                 print(f"  {name}: failed ({type(e).__name__}: {e})")
         if not self.save:
             plt.show()
+
+
+# Mars Subclass
+class Mars(Diagnostic):
+    def __init__(self):
+        pass
+
+    def run_mars(self):
+        pass
+
+
+# Uranus Subclass
+class Uranus(Diagnostic):
+    def __init__(self):
+        pass
+
+    def run_uranus(self):
+        pass
